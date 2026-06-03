@@ -1,0 +1,18 @@
+# 业务数据文件（含敏感信息，不上传）
+docs/*.xlsx
+docs/*.xls
+docs/*.csv
+
+# 输出目录
+拆分结果/
+拆分检查/
+
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+
+# Claude Code
+.claude/
