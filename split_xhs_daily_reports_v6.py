@@ -41,23 +41,10 @@ from xml.sax.saxutils import escape
 VERSION = "v6"
 SHEET_NAME = "汇总数据源"
 
-# 基于当前大日报/小日报模板校准的列映射：
-# 大日报 A:E -> 小日报 A:E
-# 大日报 G:M -> 小日报 F:L，跳过大日报 F【发布形式】
-# 大日报 AO【现金消费】 -> 小日报 M，跳过大日报 N【账面消费】
-# 大日报 O:AI -> 小日报 N:AH
-# 大日报 AJ:AN -> 小日报 AI:AM。
-# 说明：当前模板第 1 行仅显示到 AI【平均互动成本】，但样例数据行实际存在 AJ:AM 4 个无表头指标位。
-# 为避免破坏既有透视/公式联动，沿用原模板数据宽度到 AM。
-SOURCE_TO_TARGET = (
-    list(zip(range(1, 6), range(1, 6))) +
-    list(zip(range(7, 14), range(6, 13))) +
-    [(41, 13)] +
-    list(zip(range(15, 36), range(14, 35))) +
-    list(zip(range(36, 41), range(35, 40)))
-)
-NEEDED_SOURCE_COLS: Set[int] = {src for src, _ in SOURCE_TO_TARGET}
-TARGET_MAX_COL = max(tgt for _, tgt in SOURCE_TO_TARGET)
+# 大日报与小日报模板【汇总数据源】列结构一致（A-AO，共 41 列），1:1 直接复制。
+SOURCE_TO_TARGET = list(zip(range(1, 42), range(1, 42)))
+NEEDED_SOURCE_COLS: Set[int] = set(range(1, 42))
+TARGET_MAX_COL = 41
 PROJECT_COL = 4
 PLAN_COL = 9
 PROJECT_PARSE_COLS = {PROJECT_COL, PLAN_COL}
@@ -674,67 +661,51 @@ def patch_calc_and_refresh(name: str, content: bytes) -> bytes:
     return content
 
 
-def _find_progress_sheet_path(zin: zipfile.ZipFile) -> Optional[str]:
-    """在模板中查找【项目进度】sheet 对应的文件路径。"""
-    try:
-        workbook_xml = ET.fromstring(read_xml_text_from_zip(zin, "xl/workbook.xml"))
-        rels_xml = ET.fromstring(read_xml_text_from_zip(zin, "xl/_rels/workbook.xml.rels"))
-    except Exception:
-        return None
-    rid_to_target = {rel.attrib.get("Id"): rel.attrib.get("Target") for rel in rels_xml if rel.attrib.get("Id")}
-    for sheet in workbook_xml.findall(f".//{{{NS_MAIN}}}sheet"):
-        if sheet.attrib.get("name") == "项目进度":
-            rid = sheet.attrib.get(f"{{{NS_REL}}}id")
-            target = rid_to_target.get(rid)
-            if not target:
-                return None
-            if target.startswith("/"):
-                return target.lstrip("/")
-            if target.startswith("xl/"):
-                return target
-            return "xl/" + target
-    return None
-
-
-def patch_progress_sheet(data: bytes, project_name: str) -> bytes:
-    """替换【项目进度】sheet 中 C3 单元格的项目名称。"""
-    escaped_name = escape(project_name)
-    space_attr = ' xml:space="preserve"' if project_name[:1].isspace() or project_name[-1:].isspace() else ""
-
-    def replace_c3(m: re.Match) -> bytes:
-        return f'<c r="C3" t="inlineStr"><is><t{space_attr}>{escaped_name}</t></is></c>'.encode("utf-8")
-
-    result = re.sub(rb'<c\b[^>]*\br="C3"[^>]*>.*?</c>', replace_c3, data, count=1, flags=re.S)
-    if result == data:
-        result = re.sub(rb'<c\b[^>]*\br="C3"[^>]*/>', replace_c3, data, count=1)
-    return result
-
-
 def patch_pivot_cache_project(data: bytes, project_name: str) -> bytes:
-    """替换 pivotCacheDefinition 中 cacheField[3]（归属项目）sharedItems 里第一个 <s> 的项目名。"""
-    escaped = escape(project_name).encode("utf-8")
-    field_count = 0
-    def replace_field(m: re.Match) -> bytes:
-        nonlocal field_count
-        field_count += 1
-        if field_count != 4:
-            return m.group(0)
-        inner = m.group(0)
-        return re.sub(rb'(<sharedItems\b[^>]*>)\s*<s\s+v="[^"]*"',
-                       rb'\1<s v="' + escaped + rb'"', inner, count=1, flags=re.S)
-    return re.sub(rb'<cacheField\b.*?</cacheField>', replace_field, data, flags=re.S)
+    """替换 pivotCacheDefinition 中归属项目的缓存：更新项目名并移除空白项。"""
+    root = ET.fromstring(data)
+    ns = NS_MAIN
+    cache_fields = root.findall(f"{{{ns}}}cacheFields/{{{ns}}}cacheField")
+    if len(cache_fields) <= 3:
+        return data
+    shared_items = cache_fields[3].find(f"{{{ns}}}sharedItems")
+    if shared_items is None:
+        return data
+
+    # 替换第一个 <s> 的项目名
+    for item in shared_items:
+        tag = item.tag.split("}")[-1]
+        if tag == "s" and "v" in item.attrib:
+            item.set("v", project_name)
+            break
+
+    # 移除所有 <m/>（空白项），让透视表重建后不出现空白行
+    for m_item in shared_items.findall(f"{{{ns}}}m"):
+        shared_items.remove(m_item)
+
+    # 更新 count 和 containsBlank
+    remaining = len(list(shared_items))
+    shared_items.set("count", str(remaining))
+    if "containsBlank" in shared_items.attrib:
+        del shared_items.attrib["containsBlank"]
+
+    ET.register_namespace("", NS_MAIN)
+    ET.register_namespace("r", NS_REL)
+    return ET.tostring(root, xml_declaration=True, encoding="UTF-8")
 
 
-def patch_pivot_table_filter(data: bytes) -> bytes:
-    """将透视表中 field[3]（归属项目 pageField）的筛选设为全选。"""
+def patch_pivot_table_filter(data: bytes, project_name: str) -> bytes:
+    """将透视表 field[3]（归属项目）筛选设为全选，配合清空缓存让 Excel 重建后自动显示全部数据。"""
     root = ET.fromstring(data)
     ns = NS_MAIN
     fields = root.findall(f"{{{ns}}}pivotFields/{{{ns}}}pivotField")
     if len(fields) <= 3:
         return data
     field3 = fields[3]
+    # 去掉多选标记，让筛选器显示为"（全部）"
     if "multipleItemSelectionAllowed" in field3.attrib:
         del field3.attrib["multipleItemSelectionAllowed"]
+    # 去掉所有 item 的隐藏标记
     for item in field3.iter(f"{{{ns}}}item"):
         if "h" in item.attrib:
             del item.attrib["h"]
@@ -743,11 +714,17 @@ def patch_pivot_table_filter(data: bytes) -> bytes:
     return ET.tostring(root, xml_declaration=True, encoding="UTF-8")
 
 
+def patch_pivot_cache_records(data: bytes) -> bytes:
+    """清空 pivotCacheRecords，强制 Excel 打开时从数据源重建缓存。"""
+    return re.sub(
+        rb'(<pivotCacheRecords\b[^>]*>).*?(</pivotCacheRecords>)',
+        rb'\1\2', data, count=1, flags=re.S)
+
+
 def write_project_workbook(template_path: Path, template_sheet_path: str, output_path: Path, rows_jsonl: Path, row_count: int, project_name: str = "") -> None:
     with zipfile.ZipFile(template_path, "r") as zin, zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zout:
         template_sheet_xml = read_xml_text_from_zip(zin, template_sheet_path)
         new_sheet_xml = build_sheet_xml(template_sheet_xml, rows_jsonl, row_count)
-        progress_sheet_path = _find_progress_sheet_path(zin) if project_name else None
         for item in zin.infolist():
             data = zin.read(item.filename)
             if item.filename == template_sheet_path:
@@ -755,12 +732,12 @@ def write_project_workbook(template_path: Path, template_sheet_path: str, output
             else:
                 data = patch_calc_and_refresh(item.filename, data)
                 if project_name:
-                    if progress_sheet_path and item.filename == progress_sheet_path:
-                        data = patch_progress_sheet(data, project_name)
-                    elif item.filename.startswith("xl/pivotCache/pivotCacheDefinition") and item.filename.endswith(".xml"):
+                    if item.filename.startswith("xl/pivotCache/pivotCacheDefinition") and item.filename.endswith(".xml"):
                         data = patch_pivot_cache_project(data, project_name)
+                    elif item.filename.startswith("xl/pivotCache/pivotCacheRecords") and item.filename.endswith(".xml"):
+                        data = patch_pivot_cache_records(data)
                     elif item.filename.startswith("xl/pivotTables/pivotTable") and item.filename.endswith(".xml"):
-                        data = patch_pivot_table_filter(data)
+                        data = patch_pivot_table_filter(data, project_name)
             zout.writestr(item, data)
 
 
