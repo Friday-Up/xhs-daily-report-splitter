@@ -662,56 +662,147 @@ def patch_calc_and_refresh(name: str, content: bytes) -> bytes:
 
 
 def patch_pivot_cache_project(data: bytes, project_name: str) -> bytes:
-    """替换 pivotCacheDefinition 中归属项目的缓存：更新项目名并移除空白项。"""
-    root = ET.fromstring(data)
-    ns = NS_MAIN
-    cache_fields = root.findall(f"{{{ns}}}cacheFields/{{{ns}}}cacheField")
-    if len(cache_fields) <= 3:
-        return data
-    shared_items = cache_fields[3].find(f"{{{ns}}}sharedItems")
-    if shared_items is None:
-        return data
+    """替换 pivotCacheDefinition 中归属项目的缓存：只保留当前项目，删除其他所有项目。
+    使用正则而非 ET，避免破坏原始 XML 声明格式导致 Excel 无法打开。"""
+    text = data.decode("utf-8")
 
-    # 替换第一个 <s> 的项目名
-    for item in shared_items:
-        tag = item.tag.split("}")[-1]
-        if tag == "s" and "v" in item.attrib:
-            item.set("v", project_name)
-            break
+    # 找到第 4 个 <cacheField>...</cacheField> 块（归属项目）
+    field_count = 0
+    def replace_field(m: re.Match) -> str:
+        nonlocal field_count
+        field_count += 1
+        if field_count != 4:
+            return m.group(0)
+        inner = m.group(0)
 
-    # 移除所有 <m/>（空白项），让透视表重建后不出现空白行
-    for m_item in shared_items.findall(f"{{{ns}}}m"):
-        shared_items.remove(m_item)
+        # 1) 提取 <sharedItems>...</sharedItems> 内容
+        si_match = re.search(r'(<sharedItems\b[^>]*>)(.*?)(</sharedItems>)', inner, re.S)
+        if not si_match:
+            return inner
 
-    # 更新 count 和 containsBlank
-    remaining = len(list(shared_items))
-    shared_items.set("count", str(remaining))
-    if "containsBlank" in shared_items.attrib:
-        del shared_items.attrib["containsBlank"]
+        si_open = si_match.group(1)
+        si_content = si_match.group(2)
+        si_close = si_match.group(3)
 
-    ET.register_namespace("", NS_MAIN)
-    ET.register_namespace("r", NS_REL)
-    return ET.tostring(root, xml_declaration=True, encoding="UTF-8")
+        # 2) 找到第一个 <s v="..."/> 并替换为当前项目名
+        first_s_match = re.search(r'<s\s+v="([^"]*)"', si_content)
+        if first_s_match:
+            old_val = first_s_match.group(1)
+            si_content = si_content.replace(
+                f'<s v="{old_val}"',
+                f'<s v="{project_name.replace(chr(34), "&quot;")}"',
+                1
+            )
+
+        # 3) 删除除第一个 <s> 之外的所有项目（包括 <m/> 和带 u="1" 的 <s>）
+        # 保留第一个 <s v="当前项目"/>
+        # 删除其余所有 <s .../> 和 <m .../>
+        # 方法：找到第一个 </s> 或 /> 之后的位置，删除后面所有 <s> 和 <m>
+        first_s_end = si_content.find('/>')
+        if first_s_end != -1:
+            first_s_end += 2
+            before_rest = si_content[:first_s_end]
+            after_rest = si_content[first_s_end:]
+            # 删除 after_rest 中的所有 <s .../>、<m .../> 和 <e .../>
+            after_rest = re.sub(r'\s*<s\s+[^>]*/?>', '', after_rest)
+            after_rest = re.sub(r'\s*<m\s*/?>', '', after_rest)
+            after_rest = re.sub(r'\s*<e\s+[^>]*/?>', '', after_rest)
+            si_content = before_rest + after_rest
+
+        # 4) 更新 count 为 1，移除 containsBlank
+        si_open = re.sub(r'\s+count="\d+"', ' count="1"', si_open)
+        si_open = re.sub(r'\s+containsBlank="[^"]*"', '', si_open)
+
+        # 5) 替换回 inner
+        new_si = si_open + si_content + si_close
+        inner = inner[:si_match.start()] + new_si + inner[si_match.end():]
+
+        return inner
+    text = re.sub(r'<cacheField\b.*?</cacheField>', replace_field, text, flags=re.S)
+
+    return text.encode("utf-8")
 
 
 def patch_pivot_table_filter(data: bytes, project_name: str) -> bytes:
-    """将透视表 field[3]（归属项目）筛选设为全选，配合清空缓存让 Excel 重建后自动显示全部数据。"""
-    root = ET.fromstring(data)
-    ns = NS_MAIN
-    fields = root.findall(f"{{{ns}}}pivotFields/{{{ns}}}pivotField")
-    if len(fields) <= 3:
+    """将透视表 field[3]（归属项目）筛选设为仅当前项目。
+    使用字节级字符串分割精确定位第 4 个 pivotField，避免正则因自闭合标签导致计数错位。
+    同时精简 items 列表，只保留 x=0（当前项目）和 default（汇总行），避免 Excel 刷新后索引错位。"""
+    # 精确匹配 <pivotField 后面是空格或 >（排除 <pivotFields）
+    pos = 0
+    field_count = 0
+    target_start = -1
+    while True:
+        idx = data.find(b'<pivotField', pos)
+        if idx == -1:
+            break
+        # 确保后面不是 's'（排除 <pivotFields）
+        next_char = data[idx + len(b'<pivotField'):idx + len(b'<pivotField') + 1]
+        if next_char in (b' ', b'>', b'\t', b'\n', b'\r'):
+            field_count += 1
+            if field_count == 4:
+                target_start = idx
+                break
+        pos = idx + 1
+
+    if target_start == -1:
         return data
-    field3 = fields[3]
-    # 去掉多选标记，让筛选器显示为"（全部）"
-    if "multipleItemSelectionAllowed" in field3.attrib:
-        del field3.attrib["multipleItemSelectionAllowed"]
-    # 去掉所有 item 的隐藏标记
-    for item in field3.iter(f"{{{ns}}}item"):
-        if "h" in item.attrib:
-            del item.attrib["h"]
-    ET.register_namespace("", NS_MAIN)
-    ET.register_namespace("r", NS_REL)
-    return ET.tostring(root, xml_declaration=True, encoding="UTF-8")
+
+    # 找到该标签的结束位置。
+    # 先尝试找 </pivotField>（带子元素的标签），再找 />（自闭合）。
+    # 注意：不能直接用 data.find(b'/>')，因为 <items> 里的 <item/> 会干扰。
+    end_tag = data.find(b'</pivotField>', target_start)
+    if end_tag != -1:
+        target_end = end_tag + len(b'</pivotField>')
+    else:
+        # 自闭合标签：确保 /> 紧跟在属性后面（前面没有 <）
+        search_pos = target_start + len(b'<pivotField')
+        while True:
+            sc = data.find(b'/>', search_pos)
+            if sc == -1:
+                return data
+            # 检查 sc 前面是否是 >（即这是标签的结束）
+            # 自闭合格式：<pivotField ... />
+            # 在 sc 之前应该能找到 > 吗？不，/> 就是结束。
+            # 简单检查：sc 前面不是 item 或 / 的结束
+            prev = data[max(0, sc-10):sc]
+            if b'<item' not in prev and b'</' not in prev:
+                target_end = sc + 2
+                break
+            search_pos = sc + 2
+        if target_end == -1:
+            return data
+
+    field_data = data[target_start:target_end]
+
+    # 1) 移除 multipleItemSelectionAllowed 属性
+    field_data = re.sub(rb'\s+multipleItemSelectionAllowed="[^"]*"', b'', field_data)
+
+    # 2) 精简 items：只保留 x=0（当前项目）和 t="default"（汇总行）
+    # 找到 <items ...>...</items> 块
+    items_start = field_data.find(b'<items')
+    items_end = field_data.find(b'</items>')
+    if items_start != -1 and items_end != -1:
+        items_end += len(b'</items>')
+        items_tag = field_data[items_start:items_end]
+
+        # 提取 <items ...> 开头标签
+        items_open_match = re.search(rb'(<items\b[^>]*>)', items_tag)
+        if items_open_match:
+            items_open = items_open_match.group(1)
+            # 保留 x=0 和 t="default" 的 item
+            kept = []
+            for m in re.finditer(rb'<item\b[^>]*?/>', items_tag):
+                item_tag = m.group(0)
+                if b'x="0"' in item_tag or b't="default"' in item_tag:
+                    kept.append(item_tag)
+            # 重建 items 块
+            new_items = items_open + b''.join(kept) + b'</items>'
+            # 更新 count
+            new_count = len(kept)
+            new_items = re.sub(rb'count="\d+"', f'count="{new_count}"'.encode(), new_items, count=1)
+            field_data = field_data[:items_start] + new_items + field_data[items_end:]
+
+    return data[:target_start] + field_data + data[target_end:]
 
 
 def patch_pivot_cache_records(data: bytes) -> bytes:
