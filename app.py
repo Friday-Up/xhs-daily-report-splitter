@@ -27,17 +27,37 @@ def run_script(args: list) -> subprocess.CompletedProcess:
     )
 
 
-def find_files(patterns: list) -> list:
+def find_files(patterns: list, directory: str = "docs") -> list:
     found = []
     seen = set()
     for p in patterns:
         for ext in [".xlsx", ".csv"]:
-            for f in glob.glob(os.path.join("docs", p + ext)):
+            for f in glob.glob(os.path.join(directory, p + ext)):
                 name = os.path.basename(f)
                 if name not in seen:
                     seen.add(name)
                     found.append(f)
     return sorted(found)
+
+def save_uploaded_file(uploaded_file, directory: str) -> str:
+    """将 Streamlit 上传的内存文件保存到磁盘，返回绝对路径。"""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    # 覆盖同名文件，避免历史文件堆积
+    file_path = directory / uploaded_file.name
+    file_path.write_bytes(uploaded_file.getvalue())
+    return str(file_path)
+
+
+def save_uploaded_file(uploaded_file, directory: str) -> str:
+    """将 Streamlit 上传的内存文件保存到磁盘，返回绝对路径。"""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    # 覆盖同名文件，避免历史文件堆积
+    file_path = directory / uploaded_file.name
+    file_path.write_bytes(uploaded_file.getvalue())
+    return str(file_path)
+
 
 
 def show_result(result: subprocess.CompletedProcess, title: str = "输出日志") -> None:
@@ -60,21 +80,48 @@ def show_result(result: subprocess.CompletedProcess, title: str = "输出日志"
 
 with tab_split:
     st.header("拆分日报")
-    st.info("请先把大日报、模板、项目清单放入 docs/ 目录")
 
-    sources = find_files(["*大日报*", "*营销*日报*", "*数据源*"])
-    templates = find_files(["*模板*"])
-    projects = find_files(["*项目*", "*清单*"])
+    mode = st.radio(
+        "选择文件来源",
+        ["自动匹配 docs/ 目录", "手动上传文件"],
+        horizontal=True,
+        key="split_mode",
+    )
 
-    if not sources or not templates or not projects:
-        st.warning("docs/ 目录下缺少必要的 Excel 文件，请检查")
+    source = template = project = None
+
+    if mode == "自动匹配 docs/ 目录":
+        sources = find_files(["*大日报*", "*营销*日报*", "*数据源*"])
+        templates = find_files(["*模板*"])
+        projects = find_files(["*项目*", "*清单*"])
+
+        if not sources or not templates or not projects:
+            st.warning("docs/ 目录下缺少必要的 Excel 文件，请检查")
+        else:
+            source = st.selectbox("大日报", sources, format_func=os.path.basename)
+            template = st.selectbox("小日报模板", templates, format_func=os.path.basename)
+            project = st.selectbox("项目清单", projects, format_func=os.path.basename)
     else:
-        source = st.selectbox("大日报", sources, format_func=os.path.basename)
-        template = st.selectbox("小日报模板", templates, format_func=os.path.basename)
-        project = st.selectbox("项目清单", projects, format_func=os.path.basename)
-        dry_run = st.checkbox("先预检", value=False, key="split_dry_run")
+        # 手动上传模式
+        upload_dir = Path("runtime/uploads")
+        st.info("支持上传大日报、拆分模板、项目清单；文件仅用于本次拆分，不会保存到 docs/")
+        source_file = st.file_uploader("大日报", type=["xlsx", "csv"], key="upload_source")
+        template_file = st.file_uploader("小日报模板", type=["xlsx"], key="upload_template")
+        project_file = st.file_uploader("项目清单", type=["xlsx", "csv"], key="upload_project")
 
-        if st.button("开始拆分", type="primary"):
+        if source_file:
+            source = save_uploaded_file(source_file, upload_dir)
+        if template_file:
+            template = save_uploaded_file(template_file, upload_dir)
+        if project_file:
+            project = save_uploaded_file(project_file, upload_dir)
+
+    dry_run = st.checkbox("先预检", value=False, key="split_dry_run")
+
+    if st.button("开始拆分", type="primary"):
+        if not source or not template or not project:
+            st.warning("请选择/上传完整的大日报、模板、项目清单")
+        else:
             args = [
                 "split_xhs_daily_reports_v6.py",
                 "--source", source,

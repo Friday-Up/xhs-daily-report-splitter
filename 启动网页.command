@@ -3,4 +3,4 @@
 cd "$(dirname "$0")"
 export STREAMLIT_TELEMETRY_EMAIL=""
 export STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
-streamlit run app.py
+streamlit run app.py --server.maxUploadSize 500
