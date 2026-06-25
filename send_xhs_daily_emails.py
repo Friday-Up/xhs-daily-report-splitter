@@ -1,0 +1,738 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+小红书广告日报批量发送邮件脚本
+
+与 split_xhs_daily_reports_v6.py 配合使用：
+读取邮件配置表，自动匹配拆分结果中的项目日报附件，批量发送邮件。
+
+依赖：Python 3.9+，仅使用标准库，无需 pandas/openpyxl。
+
+示例（先预检）：
+python send_xhs_daily_emails.py --config docs/邮件配置表.xlsx --output-dir 拆分结果 --dry-run
+
+示例（正式发送）：
+python send_xhs_daily_emails.py --config docs/邮件配置表.xlsx --output-dir 拆分结果
+
+环境变量（推荐，避免密码入命令行历史）：
+XHS_MAIL_HOST=smtp.ssjxgroup.com
+XHS_MAIL_PORT=25
+XHS_MAIL_USER=DataExtraction@seif.com
+XHS_MAIL_PASS=your_password
+XHS_MAIL_SENDER=DataExtraction@ssjxgroup.com
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import os
+import re
+import smtplib
+import sys
+import time
+import zipfile
+from dataclasses import dataclass
+from datetime import datetime
+from email import encoders
+from email.mime.base import MIMEBase
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.utils import encode_rfc2231
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+from xml.etree import ElementTree as ET
+
+VERSION = "v1"
+
+NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+PROJECT_HEADER_CANDIDATES = {"项目名", "项目名称", "归属项目", "project", "project_name"}
+RECIPIENT_HEADER_CANDIDATES = {"收件人邮箱", "收件人", "to", "recipient", "recipients"}
+CC_HEADER_CANDIDATES = {"抄送人邮箱", "抄送人", "cc"}
+SUBJECT_HEADER_CANDIDATES = {"邮件标题", "标题", "subject"}
+BODY_HEADER_CANDIDATES = {"邮件正文", "正文", "body", "content"}
+SEND_FLAG_HEADER_CANDIDATES = {"是否发送", "发送", "send", "enabled", "是否启用"}
+
+FALSE_STATUS = {"否", "不", "不发送", "无效", "停用", "不启用", "禁用", "false", "0", "no", "n", "inactive", "disabled"}
+
+DEFAULT_SUBJECT_TEMPLATE = "助推日报-{项目名}-小红书-京东-京汇达-{日期}"
+DEFAULT_BODY_TEMPLATE = "Dear，附件内容为[{项目名}]日报数据，请查收。"
+
+DATE_FORMAT = "%Y/%m/%d"
+
+
+class EmailSendError(Exception):
+    pass
+
+
+@dataclass
+class MailConfig:
+    project: str
+    recipients: List[str]
+    cc: List[str]
+    subject_template: str
+    body_template: str
+    enabled: bool
+
+
+def safe_filename(name: str, max_len: int = 90) -> str:
+    """将任意项目名转换为安全的文件名字符串（与拆分脚本保持一致）。"""
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(name)).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .") or "未命名项目"
+    if len(cleaned) <= max_len:
+        return cleaned
+    digest = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:8]
+    return cleaned[: max_len - 9] + "_" + digest
+
+
+def parse_email_list(raw: str) -> List[str]:
+    """按常见分隔符拆分邮箱列表，过滤空值。"""
+    if not raw:
+        return []
+    parts = re.split(r"[,;\n\r]+", raw)
+    return [p.strip() for p in parts if p.strip() and "@" in p]
+
+
+def is_false_value(raw: str) -> bool:
+    return raw.strip().lower() in FALSE_STATUS
+
+
+def col_to_num(col: str) -> int:
+    n = 0
+    for ch in col.upper():
+        n = n * 26 + (ord(ch) - 64)
+    return n
+
+
+def num_to_col(n: int) -> str:
+    s = ""
+    while n:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def html_escape(text: str) -> str:
+    """简单的 XML 文本转义。"""
+    return (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def load_shared_strings(zf: zipfile.ZipFile) -> List[str]:
+    """读取 xlsx 的共享字符串表。"""
+    if "xl/sharedStrings.xml" not in zf.namelist():
+        return []
+    tree = ET.parse(zf.open("xl/sharedStrings.xml"))
+    return [
+        "".join(t.text or "" for t in si.iter(f"{{{NS_MAIN}}}t"))
+        for si in tree.iter(f"{{{NS_MAIN}}}si")
+    ]
+
+
+def cell_text(cell: ET.Element, shared_strings: List[str]) -> str:
+    """从 <c> 单元格元素中提取文本值。"""
+    t = cell.attrib.get("t")
+    v = cell.find(f"{{{NS_MAIN}}}v")
+    if v is None:
+        is_elem = cell.find(f"{{{NS_MAIN}}}is")
+        if is_elem is not None:
+            return "".join(t.text or "" for t in is_elem.iter(f"{{{NS_MAIN}}}t"))
+        return ""
+    text = v.text or ""
+    if t == "s":
+        try:
+            return shared_strings[int(text)]
+        except (IndexError, ValueError):
+            return text
+    return text
+
+
+def read_xlsx_rows(path: Path) -> List[Dict[int, str]]:
+    """读取 xlsx 第一个 sheet，返回每行单元格的字典 {列索引: 文本}。"""
+    rows: List[Dict[int, str]] = []
+    with zipfile.ZipFile(path, "r") as zf:
+        shared_strings = load_shared_strings(zf)
+
+        workbook = ET.parse(zf.open("xl/workbook.xml"))
+        rels = ET.parse(zf.open("xl/_rels/workbook.xml.rels"))
+        rid_to_target = {
+            rel.attrib.get("Id"): rel.attrib.get("Target")
+            for rel in rels.iter()
+            if rel.attrib.get("Id") and rel.attrib.get("Target")
+        }
+        first_rid = None
+        for sheet in workbook.iter(f"{{{NS_MAIN}}}sheet"):
+            first_rid = sheet.attrib.get(f"{{{NS_REL}}}id")
+            if first_rid:
+                break
+        if not first_rid:
+            return rows
+        target = rid_to_target.get(first_rid, "")
+        sheet_path = target.lstrip("/")
+        if sheet_path.startswith("xl/"):
+            pass
+        elif sheet_path:
+            sheet_path = "xl/" + sheet_path
+        else:
+            return rows
+        if sheet_path not in zf.namelist():
+            return rows
+
+        tree = ET.parse(zf.open(sheet_path))
+        for row in tree.iter(f"{{{NS_MAIN}}}row"):
+            cells: Dict[int, str] = {}
+            for c in row.iter(f"{{{NS_MAIN}}}c"):
+                r = c.attrib.get("r", "")
+                m = re.match(r"([A-Z]+)", r.upper())
+                if not m:
+                    continue
+                col_idx = col_to_num(m.group(1)) - 1
+                cells[col_idx] = cell_text(c, shared_strings)
+            if cells:
+                rows.append(cells)
+    return rows
+
+
+def read_csv_rows(path: Path) -> List[Dict[int, str]]:
+    """读取 CSV，返回与 xlsx 一致的结构。"""
+    rows: List[Dict[int, str]] = []
+    with open(path, "r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.reader(f)
+        for cells in reader:
+            rows.append({i: cell.strip() for i, cell in enumerate(cells)})
+    return rows
+
+
+def detect_header_index(header_value: str, candidates: set) -> Optional[str]:
+    """判断表头是否匹配某组候选字段，返回统一的 key。"""
+    hv = str(header_value).strip().lower()
+    for cand in candidates:
+        if cand.lower() in hv:
+            return cand
+    return None
+
+
+def build_header_map(first_row: Dict[int, str]) -> Dict[str, int]:
+    """根据第一行表头，建立统一 key -> 列索引 的映射。"""
+    mapping: Dict[str, int] = {}
+    for idx, value in first_row.items():
+        if not value:
+            continue
+        key = None
+        if detect_header_index(value, PROJECT_HEADER_CANDIDATES):
+            key = "project"
+        elif detect_header_index(value, RECIPIENT_HEADER_CANDIDATES):
+            key = "recipients"
+        elif detect_header_index(value, CC_HEADER_CANDIDATES):
+            key = "cc"
+        elif detect_header_index(value, SUBJECT_HEADER_CANDIDATES):
+            key = "subject"
+        elif detect_header_index(value, BODY_HEADER_CANDIDATES):
+            key = "body"
+        elif detect_header_index(value, SEND_FLAG_HEADER_CANDIDATES):
+            key = "enabled"
+        if key and key not in mapping:
+            mapping[key] = idx
+    return mapping
+
+
+def load_mail_configs(path: Path) -> List[MailConfig]:
+    """加载邮件配置表，支持 .xlsx 和 .csv。"""
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        rows = read_csv_rows(path)
+    elif suffix == ".xlsx":
+        rows = read_xlsx_rows(path)
+    else:
+        raise EmailSendError(f"不支持的配置表格式：{suffix}（仅支持 .xlsx / .csv）")
+
+    if not rows:
+        raise EmailSendError("配置表为空或未读到数据")
+
+    header_map = build_header_map(rows[0])
+    if "project" not in header_map:
+        raise EmailSendError("配置表缺少「项目名称」列，请检查表头")
+
+    configs: List[MailConfig] = []
+    for row in rows[1:]:
+        project = row.get(header_map.get("project", -1), "").strip()
+        if not project:
+            continue
+
+        enabled_raw = row.get(header_map.get("enabled", -1), "是").strip()
+        enabled = not is_false_value(enabled_raw)
+
+        configs.append(
+            MailConfig(
+                project=project,
+                recipients=parse_email_list(row.get(header_map.get("recipients", -1), "")),
+                cc=parse_email_list(row.get(header_map.get("cc", -1), "")),
+                subject_template=row.get(header_map.get("subject", -1), "").strip(),
+                body_template=row.get(header_map.get("body", -1), "").strip(),
+                enabled=enabled,
+            )
+        )
+    return configs
+
+
+def render_template(template: str, project: str, date_str: str) -> str:
+    """替换模板变量。"""
+    if not template:
+        return ""
+    return (
+        template.replace("{项目名}", project)
+        .replace("{项目名称}", project)
+        .replace("{project}", project)
+        .replace("{日期}", date_str)
+        .replace("{date}", date_str)
+    )
+
+
+def find_attachment(project: str, hint: str, output_dir: Path) -> Optional[Path]:
+    """根据项目名或显式提示匹配拆分结果中的附件。"""
+    if not output_dir.exists():
+        return None
+
+    # 1. 配置表里显式写的附件文件名
+    if hint:
+        exact = output_dir / hint
+        if exact.is_file():
+            return exact
+
+    # 2. 安全文件名精确匹配（与拆分脚本输出规则一致）
+    safe = safe_filename(project) + ".xlsx"
+    safe_path = output_dir / safe
+    if safe_path.is_file():
+        return safe_path
+
+    # 3. 文件名包含项目名，且唯一
+    candidates = [p for p in output_dir.glob("*.xlsx") if project in p.name]
+    if len(candidates) == 1:
+        return candidates[0]
+
+    return None
+
+
+def load_dotenv(path: Path = Path(".env")) -> None:
+    """轻量读取 .env 文件到环境变量（不覆盖已有值）。"""
+    if not path.exists():
+        return
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+
+
+def resolve_credential(args, env_key: str, arg_value: Optional[str], default: str = "") -> str:
+    """命令行参数 > 环境变量 > 默认值。"""
+    if arg_value:
+        return arg_value
+    return os.environ.get(env_key, default)
+
+
+def send_one_email(
+    smtp_host: str,
+    smtp_port: int,
+    user: str,
+    password: str,
+    sender: str,
+    recipients: Sequence[str],
+    cc: Sequence[str],
+    subject: str,
+    body: str,
+    attachment_path: Optional[Path],
+    use_tls: bool,
+) -> None:
+    """通过 SMTP 发送一封邮件。"""
+    msg = MIMEMultipart()
+    msg["From"] = sender
+    msg["To"] = "; ".join(recipients)
+    if cc:
+        msg["Cc"] = "; ".join(cc)
+    msg["Subject"] = subject
+    msg.attach(MIMEText(body, "plain", "utf-8"))
+
+    if attachment_path:
+        with open(attachment_path, "rb") as f:
+            part = MIMEBase("application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            part.set_payload(f.read())
+        encoders.encode_base64(part)
+        filename = attachment_path.name
+        try:
+            ascii_name = filename.encode("ascii").decode("ascii")
+            part["Content-Disposition"] = f'attachment; filename="{ascii_name}"'
+        except UnicodeEncodeError:
+            encoded = encode_rfc2231(filename, charset="utf-8")
+            part["Content-Disposition"] = f"attachment; filename*={encoded}"
+        msg.attach(part)
+
+    all_recipients = list(recipients) + list(cc)
+    with smtplib.SMTP(smtp_host, smtp_port, timeout=30) as server:
+        server.ehlo()
+        if use_tls:
+            server.starttls()
+            server.ehlo()
+        server.login(user, password)
+        server.sendmail(sender, all_recipients, msg.as_string())
+
+
+def write_report(report_path: Path, rows: List[Tuple]) -> None:
+    """输出发送结果 CSV 报告。"""
+    with open(report_path, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["项目名", "收件人", "抄送人", "附件", "状态", "错误信息"])
+        writer.writerows(rows)
+
+
+def cleanup_old_reports(output_dir: Path, days: int = 7) -> int:
+    """删除 output_dir 下超过 days 天的邮件发送报告。"""
+    if not output_dir.exists():
+        return 0
+    cutoff = time.time() - days * 86400
+    removed = 0
+    for path in output_dir.glob("邮件发送报告-*.csv"):
+        if path.is_file() and path.stat().st_mtime < cutoff:
+            path.unlink()
+            removed += 1
+    return removed
+
+
+def load_split_projects(output_dir: Path) -> List[str]:
+    """从拆分结果的 项目拆分清单.csv 读取项目名列表。"""
+    csv_path = output_dir / "项目拆分清单.csv"
+    if not csv_path.exists():
+        return []
+    projects: List[str] = []
+    with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            name = row.get("项目名", "").strip()
+            if name:
+                projects.append(name)
+    return projects
+
+
+def sync_mail_config(config_path: Path, output_dir: Path) -> int:
+    """根据拆分结果同步邮件配置表，保留已有的收件人/抄送人/是否发送。"""
+    projects = load_split_projects(output_dir)
+    if not projects:
+        raise EmailSendError(f"未找到拆分结果项目清单：{output_dir / '项目拆分清单.csv'}")
+
+    existing: Dict[str, Dict[str, str]] = {}
+    if config_path.exists():
+        try:
+            configs = load_mail_configs(config_path)
+            for cfg in configs:
+                existing[cfg.project] = {
+                    "recipients": ";".join(cfg.recipients),
+                    "cc": ";".join(cfg.cc),
+                    "subject": cfg.subject_template,
+                    "body": cfg.body_template,
+                    "enabled": "是" if cfg.enabled else "否",
+                }
+        except EmailSendError:
+            pass
+
+    headers = ["项目名称", "收件人邮箱", "抄送人邮箱", "邮件标题", "邮件正文", "是否发送"]
+    rows: List[List[str]] = []
+    for project in projects:
+        old = existing.get(project, {})
+        rows.append([
+            project,
+            old.get("recipients", ""),
+            old.get("cc", ""),
+            old.get("subject", DEFAULT_SUBJECT_TEMPLATE),
+            old.get("body", DEFAULT_BODY_TEMPLATE),
+            old.get("enabled", "是"),
+        ])
+
+    write_simple_xlsx(config_path, headers, rows)
+    return len(rows)
+
+
+def write_simple_xlsx(path: Path, headers: List[str], rows: List[List[str]]) -> None:
+    """用标准库构造一个最小可用 xlsx 文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
+            '</Types>',
+        )
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>',
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>'
+            '</Relationships>',
+        )
+
+        all_strings: List[str] = []
+        string_index: Dict[str, int] = {}
+
+        def add_string(s: str) -> int:
+            if s in string_index:
+                return string_index[s]
+            idx = len(all_strings)
+            all_strings.append(s)
+            string_index[s] = idx
+            return idx
+
+        def cell_xml(ref: str, value: str) -> str:
+            idx = add_string(value)
+            return f'<c r="{ref}" t="s"><v>{idx}</v></c>'
+
+        sheet_parts = [
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+            f'<worksheet xmlns="{NS_MAIN}">',
+            '<sheetData>',
+        ]
+        all_data = [headers] + rows
+        for r_idx, row in enumerate(all_data, 1):
+            sheet_parts.append(f'<row r="{r_idx}">')
+            for c_idx, value in enumerate(row):
+                ref = f"{num_to_col(c_idx + 1)}{r_idx}"
+                sheet_parts.append(cell_xml(ref, str(value)))
+            sheet_parts.append('</row>')
+        sheet_parts.extend(['</sheetData>', '</worksheet>'])
+        zf.writestr("xl/worksheets/sheet1.xml", "".join(sheet_parts))
+
+        si_parts = [f'<si><t>{html_escape(s)}</t></si>' for s in all_strings]
+        zf.writestr(
+            "xl/sharedStrings.xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<sst xmlns="{NS_MAIN}" count="{len(all_strings)}" uniqueCount="{len(all_strings)}">'
+            + "".join(si_parts)
+            + '</sst>',
+        )
+
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<workbook xmlns="{NS_MAIN}" xmlns:r="{NS_REL}">'
+            '<sheets><sheet name="邮件配置" sheetId="1" r:id="rId1"/></sheets>'
+            '</workbook>',
+        )
+
+
+def create_sample_config_xlsx(path: Path) -> None:
+    """生成一个示例邮件配置表 xlsx（零依赖）。"""
+    headers = ["项目名称", "收件人邮箱", "抄送人邮箱", "邮件标题", "邮件正文", "是否发送"]
+    sample_rows = [
+        [
+            "测试A",
+            "zhanganrong.5@seif.com;xudongkui@seif.com",
+            "zhanganrong.5@seif.com;xudongkui@seif.com",
+            "助推日报-{项目名}-小红书-京东-京汇达-{日期}",
+            "Dear，附件内容为[{项目名}]日报数据，请查收。",
+            "是",
+        ],
+        ["测试B", "", "", "", "", "是"],
+        ["测试C", "", "", "", "", "是"],
+    ]
+    write_simple_xlsx(path, headers, sample_rows)
+
+
+def main() -> int:
+    load_dotenv(Path(".env"))
+
+    parser = argparse.ArgumentParser(
+        description="小红书广告日报批量发送邮件脚本",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+环境变量（优先级低于命令行参数）：
+  XHS_MAIL_HOST    SMTP 服务器，默认 smtp.ssjxgroup.com
+  XHS_MAIL_PORT    SMTP 端口，默认 25
+  XHS_MAIL_USER    SMTP 登录账号
+  XHS_MAIL_PASS    SMTP 登录密码
+  XHS_MAIL_SENDER  发件人邮箱，默认与 XHS_MAIL_USER 相同
+""",
+    )
+    parser.add_argument("--config", default="docs/邮件配置表.xlsx", help="邮件配置表路径（.xlsx 或 .csv）")
+    parser.add_argument("--output-dir", default="拆分结果", help="拆分结果目录，用于匹配附件")
+    parser.add_argument("--sender", help="发件人邮箱")
+    parser.add_argument("--user", help="SMTP 登录账号")
+    parser.add_argument("--password", help="SMTP 登录密码")
+    parser.add_argument("--host", help="SMTP 服务器")
+    parser.add_argument("--port", type=int, help="SMTP 端口")
+    parser.add_argument("--no-tls", action="store_true", help="禁用 STARTTLS")
+    parser.add_argument("--delay", type=float, default=1.0, help="每封邮件间隔秒数，默认 1")
+    parser.add_argument("--date", help="指定日期，格式 YYYY/MM/DD，默认取当天")
+    parser.add_argument("--dry-run", action="store_true", help="只预检不实际发送")
+    parser.add_argument("--create-sample", action="store_true", help="在 --config 路径生成示例配置表后退出")
+    parser.add_argument("--sync-config", action="store_true", help="根据拆分结果同步邮件配置表后退出")
+    parser.add_argument("--keep-reports", type=int, default=7, help="保留邮件发送报告的天数，默认 7")
+    args = parser.parse_args()
+
+    config_path = Path(args.config)
+
+    if args.create_sample:
+        create_sample_config_xlsx(config_path)
+        print(f"[OK] 已生成示例配置表：{config_path}")
+        print("       请用 Excel 打开填写真实邮箱后再运行发送。")
+        return 0
+
+    output_dir = Path(args.output_dir)
+
+    if args.sync_config:
+        try:
+            count = sync_mail_config(config_path, output_dir)
+            print(f"[OK] 已根据拆分结果同步配置表：{config_path}")
+            print(f"       共 {count} 个项目，请用 Excel 打开维护收件人/抄送人/是否发送。")
+        except EmailSendError as e:
+            print(f"[错误] 同步配置表失败：{e}")
+            return 1
+        return 0
+
+    host = resolve_credential(args, "XHS_MAIL_HOST", args.host, "smtp.ssjxgroup.com")
+    port = int(resolve_credential(args, "XHS_MAIL_PORT", str(args.port) if args.port else "", "25"))
+    user = resolve_credential(args, "XHS_MAIL_USER", args.user)
+    password = resolve_credential(args, "XHS_MAIL_PASS", args.password)
+    sender = resolve_credential(args, "XHS_MAIL_SENDER", args.sender, user)
+
+    if not user or not password:
+        print("[错误] 缺少 SMTP 账号或密码。请通过 --user/--password 传入，或设置 XHS_MAIL_USER / XHS_MAIL_PASS 环境变量。")
+        return 1
+
+    if not config_path.exists():
+        print(f"[错误] 未找到配置表：{config_path}")
+        print("       可先运行：python send_xhs_daily_emails.py --create-sample")
+        return 1
+
+    try:
+        configs = load_mail_configs(config_path)
+    except EmailSendError as e:
+        print(f"[错误] 读取配置表失败：{e}")
+        return 1
+
+    if not configs:
+        print("[错误] 配置表中没有可处理的项目")
+        return 1
+
+    today_str = args.date if args.date else datetime.now().strftime(DATE_FORMAT)
+
+    print("=" * 54)
+    print("  小红书广告日报批量发送邮件")
+    print("=" * 54)
+    print(f"  配置表：{config_path}")
+    print(f"  附件目录：{output_dir}")
+    print(f"  SMTP：{host}:{port}（TLS={'关闭' if args.no_tls else '开启'}）")
+    print(f"  发件人：{sender}")
+    print(f"  日期：{today_str}")
+    print(f"  项目数：{len(configs)}")
+    if args.dry_run:
+        print("  模式：--dry-run（只预检，不发送）")
+    print("=" * 54)
+    print()
+
+    report_rows: List[Tuple] = []
+    success_count = 0
+    skip_count = 0
+    fail_count = 0
+
+    for cfg in configs:
+        print(f"• {cfg.project}")
+        if not cfg.enabled:
+            print(f"  -> 跳过（是否发送 = 否）")
+            report_rows.append((cfg.project, "", "", "", "跳过", "配置表中设置为不发送"))
+            skip_count += 1
+            continue
+
+        if not cfg.recipients:
+            print(f"  -> 跳过（收件人为空）")
+            report_rows.append((cfg.project, "", "", "", "跳过", "收件人为空"))
+            skip_count += 1
+            continue
+
+        attachment_path = find_attachment(cfg.project, "", output_dir)
+        if not attachment_path:
+            print(f"  -> 失败（未找到附件）")
+            report_rows.append((cfg.project, ";".join(cfg.recipients), ";".join(cfg.cc), "", "失败", "未找到附件"))
+            fail_count += 1
+            continue
+
+        subject = render_template(cfg.subject_template or DEFAULT_SUBJECT_TEMPLATE, cfg.project, today_str)
+        body = render_template(cfg.body_template or DEFAULT_BODY_TEMPLATE, cfg.project, today_str)
+
+        print(f"  收件人：{'; '.join(cfg.recipients)}")
+        if cfg.cc:
+            print(f"  抄送：{'; '.join(cfg.cc)}")
+        print(f"  标题：{subject}")
+        print(f"  附件：{attachment_path.name}")
+
+        if args.dry_run:
+            print(f"  -> [dry-run] 模拟成功")
+            report_rows.append((cfg.project, ";".join(cfg.recipients), ";".join(cfg.cc), attachment_path.name, "dry-run 成功", ""))
+            success_count += 1
+            continue
+
+        try:
+            send_one_email(
+                smtp_host=host,
+                smtp_port=port,
+                user=user,
+                password=password,
+                sender=sender,
+                recipients=cfg.recipients,
+                cc=cfg.cc,
+                subject=subject,
+                body=body,
+                attachment_path=attachment_path,
+                use_tls=not args.no_tls,
+            )
+            print(f"  -> 发送成功")
+            report_rows.append((cfg.project, ";".join(cfg.recipients), ";".join(cfg.cc), attachment_path.name, "成功", ""))
+            success_count += 1
+        except Exception as e:
+            print(f"  -> 发送失败：{e}")
+            report_rows.append((cfg.project, ";".join(cfg.recipients), ";".join(cfg.cc), attachment_path.name, "失败", str(e)))
+            fail_count += 1
+
+        if args.delay and args.delay > 0:
+            time.sleep(args.delay)
+
+    print()
+    print("=" * 54)
+    print(f"  发送完成：成功 {success_count}，跳过 {skip_count}，失败 {fail_count}")
+    print("=" * 54)
+
+    report_name = f"邮件发送报告-{datetime.now().strftime('%Y%m%d-%H%M%S')}.csv"
+    report_path = Path(args.output_dir) / report_name
+    write_report(report_path, report_rows)
+    print(f"  报告已保存：{report_path}")
+
+    removed = cleanup_old_reports(Path(args.output_dir), args.keep_reports)
+    if removed:
+        print(f"  已清理 {removed} 份 {args.keep_reports} 天前的旧报告")
+
+    return 1 if fail_count > 0 else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

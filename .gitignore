@@ -16,3 +16,5 @@ __pycache__/
 
 # Claude Code
 .claude/
+# 本地邮箱凭据，勿上传
+.env
