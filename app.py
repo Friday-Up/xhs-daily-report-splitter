@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Optional
 
 import streamlit as st
 
@@ -49,15 +50,59 @@ def save_uploaded_file(uploaded_file, directory: str) -> str:
     return str(file_path)
 
 
-def save_uploaded_file(uploaded_file, directory: str) -> str:
-    """将 Streamlit 上传的内存文件保存到磁盘，返回绝对路径。"""
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    # 覆盖同名文件，避免历史文件堆积
-    file_path = directory / uploaded_file.name
-    file_path.write_bytes(uploaded_file.getvalue())
-    return str(file_path)
+def open_file_location(path: str) -> None:
+    """在系统文件管理器中打开文件所在位置。"""
+    path = Path(path).resolve()
+    if sys.platform == "darwin":
+        subprocess.run(["open", "-R", str(path)], check=False)
+    elif sys.platform == "win32":
+        subprocess.run(["explorer", "/select," + str(path)], check=False)
+    else:
+        subprocess.run(["xdg-open", str(path.parent)], check=False)
 
+
+def file_selector_card(label: str, patterns: list, upload_key: str, upload_dir: Path) -> Optional[str]:
+    """渲染一个文件选择卡片：优先使用 docs 下拉选择，上传文件可覆盖。"""
+    matched = find_files(patterns)
+
+    with st.container(border=True):
+        st.subheader(label)
+
+        if matched:
+            selected = st.selectbox(
+                f"选择 {label}",
+                matched,
+                format_func=os.path.basename,
+                key=f"{upload_key}_select",
+            )
+        else:
+            selected = None
+            st.info(f"docs/ 中未匹配到 {label}，请直接上传")
+            st.selectbox(
+                f"选择 {label}",
+                ["（无）"],
+                disabled=True,
+                key=f"{upload_key}_select_empty",
+            )
+
+        uploaded = st.file_uploader(
+            "或上传新文件覆盖",
+            type=["xlsx", "csv"],
+            key=f"{upload_key}_upload",
+        )
+
+        effective = save_uploaded_file(uploaded, upload_dir) if uploaded else selected
+
+        if effective:
+            col_btn, _ = st.columns([1, 4])
+            with col_btn:
+                if st.button("📂 打开文件位置", key=f"{upload_key}_open"):
+                    open_file_location(effective)
+            st.caption(f"将使用：{os.path.basename(effective)}")
+            return effective
+        else:
+            st.warning("尚未选择文件")
+            return None
 
 
 def show_result(result: subprocess.CompletedProcess, title: str = "输出日志") -> None:
@@ -80,41 +125,17 @@ def show_result(result: subprocess.CompletedProcess, title: str = "输出日志"
 
 with tab_split:
     st.header("拆分日报")
+    st.caption("大日报每天需更新，项目清单偶尔更新；上传文件会覆盖 docs/ 中的选择")
 
-    mode = st.radio(
-        "选择文件来源",
-        ["自动匹配 docs/ 目录", "手动上传文件"],
-        horizontal=True,
-        key="split_mode",
-    )
+    upload_dir = Path("runtime/uploads")
 
-    source = template = project = None
+    col1, col2 = st.columns(2)
+    with col1:
+        source = file_selector_card("大日报", ["*大日报*", "*营销*日报*", "*数据源*"], "source", upload_dir)
+    with col2:
+        template = file_selector_card("小日报模板", ["*模板*"], "template", upload_dir)
 
-    if mode == "自动匹配 docs/ 目录":
-        sources = find_files(["*大日报*", "*营销*日报*", "*数据源*"])
-        templates = find_files(["*模板*"])
-        projects = find_files(["*项目*", "*清单*"])
-
-        if not sources or not templates or not projects:
-            st.warning("docs/ 目录下缺少必要的 Excel 文件，请检查")
-        else:
-            source = st.selectbox("大日报", sources, format_func=os.path.basename)
-            template = st.selectbox("小日报模板", templates, format_func=os.path.basename)
-            project = st.selectbox("项目清单", projects, format_func=os.path.basename)
-    else:
-        # 手动上传模式
-        upload_dir = Path("runtime/uploads")
-        st.info("支持上传大日报、拆分模板、项目清单；文件仅用于本次拆分，不会保存到 docs/")
-        source_file = st.file_uploader("大日报", type=["xlsx", "csv"], key="upload_source")
-        template_file = st.file_uploader("小日报模板", type=["xlsx"], key="upload_template")
-        project_file = st.file_uploader("项目清单", type=["xlsx", "csv"], key="upload_project")
-
-        if source_file:
-            source = save_uploaded_file(source_file, upload_dir)
-        if template_file:
-            template = save_uploaded_file(template_file, upload_dir)
-        if project_file:
-            project = save_uploaded_file(project_file, upload_dir)
+    project = file_selector_card("项目清单", ["*项目*", "*清单*"], "project", upload_dir)
 
     dry_run = st.checkbox("先预检", value=False, key="split_dry_run")
 
