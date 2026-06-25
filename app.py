@@ -66,42 +66,42 @@ def file_selector_card(label: str, patterns: list, upload_key: str, upload_dir: 
     matched = find_files(patterns)
 
     with st.container(border=True):
-        st.subheader(label)
+        # 卡片标题，比 subheader 更紧凑
+        st.markdown(f"**{label}**")
 
         if matched:
-            selected = st.selectbox(
-                f"选择 {label}",
-                matched,
-                format_func=os.path.basename,
-                key=f"{upload_key}_select",
-            )
+            col_select, col_open = st.columns([8, 1])
+            with col_select:
+                selected = st.selectbox(
+                    label,
+                    matched,
+                    format_func=os.path.basename,
+                    key=f"{upload_key}_select",
+                    label_visibility="collapsed",
+                )
+            with col_open:
+                # 图标按钮，hover 显示提示
+                if st.button("📂", key=f"{upload_key}_open", help="打开文件位置"):
+                    open_file_location(selected)
         else:
             selected = None
-            st.info(f"docs/ 中未匹配到 {label}，请直接上传")
-            st.selectbox(
-                f"选择 {label}",
-                ["（无）"],
-                disabled=True,
-                key=f"{upload_key}_select_empty",
-            )
+            st.caption(f"docs/ 未匹配到 {label}，请直接上传")
 
+        st.caption("或上传覆盖")
         uploaded = st.file_uploader(
-            "或上传新文件覆盖",
+            "上传覆盖",
             type=["xlsx", "csv"],
             key=f"{upload_key}_upload",
+            label_visibility="collapsed",
         )
 
         effective = save_uploaded_file(uploaded, upload_dir) if uploaded else selected
 
         if effective:
-            col_btn, _ = st.columns([1, 4])
-            with col_btn:
-                if st.button("📂 打开文件位置", key=f"{upload_key}_open"):
-                    open_file_location(effective)
             st.caption(f"将使用：{os.path.basename(effective)}")
             return effective
         else:
-            st.warning("尚未选择文件")
+            st.caption("⚠️ 尚未选择文件")
             return None
 
 
@@ -125,7 +125,7 @@ def show_result(result: subprocess.CompletedProcess, title: str = "输出日志"
 
 with tab_split:
     st.header("拆分日报")
-    st.caption("大日报每天需更新，项目清单偶尔更新；上传文件会覆盖 docs/ 中的选择")
+    st.caption("上传文件会覆盖 docs/ 中的选择")
 
     upload_dir = Path("runtime/uploads")
 
