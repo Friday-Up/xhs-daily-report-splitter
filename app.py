@@ -3,7 +3,6 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional
 
 import streamlit as st
 
@@ -11,8 +10,6 @@ import streamlit as st
 os.chdir(Path(__file__).parent)
 
 st.set_page_config(page_title="小红书广告日报工具", layout="wide")
-
-
 
 st.title("📊 小红书广告日报工具")
 
@@ -40,11 +37,11 @@ def find_files(patterns: list, directory: str = "docs") -> list:
                     found.append(f)
     return sorted(found)
 
+
 def save_uploaded_file(uploaded_file, directory: str) -> str:
-    """将 Streamlit 上传的内存文件保存到磁盘，返回绝对路径。"""
+    """将上传的内存文件保存到磁盘，返回绝对路径。"""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    # 覆盖同名文件，避免历史文件堆积
     file_path = directory / uploaded_file.name
     file_path.write_bytes(uploaded_file.getvalue())
     return str(file_path)
@@ -61,14 +58,18 @@ def open_file_location(path: str) -> None:
         subprocess.run(["xdg-open", str(path.parent)], check=False)
 
 
-def file_selector_card(label: str, patterns: list, upload_key: str, upload_dir: Path) -> Optional[str]:
-    """渲染一个文件选择卡片：优先使用 docs 下拉选择，上传文件可覆盖。"""
+def file_selector_card(label: str, patterns: list, upload_key: str, upload_dir: Path):
+    """渲染一个文件选择卡片：docs 下拉选择 + 可折叠的上传覆盖。"""
     matched = find_files(patterns)
+    override_key = f"{upload_key}_override"
+    show_upload_key = f"{upload_key}_show_upload"
+    upload_path = st.session_state.get(override_key)
 
     with st.container(border=True):
-        # 卡片标题，比 subheader 更紧凑
         st.markdown(f"**{label}**")
 
+        # 下拉选择（若已有上传覆盖则禁用交互但保留展示）
+        selected = None
         if matched:
             col_select, col_open = st.columns([8, 1])
             with col_select:
@@ -78,37 +79,50 @@ def file_selector_card(label: str, patterns: list, upload_key: str, upload_dir: 
                     format_func=os.path.basename,
                     key=f"{upload_key}_select",
                     label_visibility="collapsed",
+                    disabled=bool(upload_path),
                 )
             with col_open:
-                # 图标按钮，hover 显示提示
                 if st.button("📂", key=f"{upload_key}_open", help="打开文件位置"):
-                    open_file_location(selected)
+                    open_file_location(upload_path or selected)
         else:
-            selected = None
             st.caption(f"docs/ 未匹配到 {label}，请直接上传")
 
-        st.caption("或上传覆盖")
-        uploaded = st.file_uploader(
-            "上传覆盖",
-            type=["xlsx", "csv"],
-            key=f"{upload_key}_upload",
-            label_visibility="collapsed",
-        )
+        effective = upload_path or selected
 
-        effective = save_uploaded_file(uploaded, upload_dir) if uploaded else selected
-
-        if effective:
-            st.caption(f"将使用：{os.path.basename(effective)}")
-            return effective
+        # 上传覆盖状态
+        if upload_path:
+            st.caption(f"将使用上传文件：{os.path.basename(upload_path)}")
+            if st.button("🗑️ 清除", key=f"{upload_key}_clear", help="清除上传，恢复 docs 选择"):
+                st.session_state[override_key] = None
+                st.rerun()
         else:
-            st.caption("⚠️ 尚未选择文件")
-            return None
+            show_upload = st.session_state.get(show_upload_key, False)
+            if not show_upload:
+                if st.button("⬆️ 上传", key=f"{upload_key}_toggle", help="上传文件覆盖"):
+                    st.session_state[show_upload_key] = True
+                    st.rerun()
+            else:
+                uploaded = st.file_uploader(
+                    "上传覆盖",
+                    type=["xlsx", "csv"],
+                    key=f"{upload_key}_upload",
+                    label_visibility="collapsed",
+                )
+                if uploaded:
+                    st.session_state[override_key] = save_uploaded_file(uploaded, upload_dir)
+                    st.session_state[show_upload_key] = False
+                    st.rerun()
+                if st.button("取消", key=f"{upload_key}_cancel"):
+                    st.session_state[show_upload_key] = False
+                    st.rerun()
+
+
+        return effective
 
 
 def show_result(result: subprocess.CompletedProcess, title: str = "输出日志") -> None:
     output = (result.stdout or "") + (result.stderr or "")
     if output:
-        # 只转义行首的标题/列表符号，避免 ====== 被解析成大标题
         escaped_lines = []
         for line in output.splitlines():
             stripped = line.lstrip()
@@ -125,21 +139,25 @@ def show_result(result: subprocess.CompletedProcess, title: str = "输出日志"
 
 with tab_split:
     st.header("拆分日报")
-    st.caption("上传文件会覆盖 docs/ 中的选择")
 
     upload_dir = Path("runtime/uploads")
 
-    col1, col2 = st.columns(2)
+    col1, col2, col3 = st.columns(3)
     with col1:
-        source = file_selector_card("大日报", ["*大日报*", "*营销*日报*", "*数据源*"], "source", upload_dir)
+        source = file_selector_card("📊 大日报", ["*大日报*", "*营销*日报*", "*数据源*"], "source", upload_dir)
     with col2:
-        template = file_selector_card("小日报模板", ["*模板*"], "template", upload_dir)
+        template = file_selector_card("📄 小日报模板", ["*模板*"], "template", upload_dir)
+    with col3:
+        project = file_selector_card("📋 项目清单", ["*项目*", "*清单*"], "project", upload_dir)
 
-    project = file_selector_card("项目清单", ["*项目*", "*清单*"], "project", upload_dir)
+    st.divider()
+    btn_col, chk_col = st.columns([1, 5])
+    with btn_col:
+        start_split = st.button("开始拆分", type="primary")
+    with chk_col:
+        dry_run = st.checkbox("先预检", value=False, key="split_dry_run")
 
-    dry_run = st.checkbox("先预检", value=False, key="split_dry_run")
-
-    if st.button("开始拆分", type="primary"):
+    if start_split:
         if not source or not template or not project:
             st.warning("请选择/上传完整的大日报、模板、项目清单")
         else:
@@ -160,15 +178,19 @@ with tab_split:
 
 with tab_send:
     st.header("发送邮件")
-    st.info("请先在 docs/ 邮件配置表.xlsx 中维护收件人/抄送人/是否发送")
+    st.info("先在 docs/ 邮件配置表.xlsx 维护收件人/抄送人/是否发送")
 
-    col1, col2 = st.columns([1, 3])
-    with col1:
-        if st.button("同步邮件配置表"):
-            with st.spinner("正在同步..."):
-                result = run_script(["send_xhs_daily_emails.py", "--sync-config"])
-            show_result(result, "同步日志")
-            st.session_state.editor_key = st.session_state.get("editor_key", 0) + 1
+    top_col1, top_col2 = st.columns([1, 3])
+    with top_col1:
+        sync_clicked = st.button("同步邮件配置表")
+    with top_col2:
+        st.caption("从拆分结果自动同步项目，仅需维护收件人/抄送人/是否发送")
+
+    if sync_clicked:
+        with st.spinner("正在同步..."):
+            result = run_script(["send_xhs_daily_emails.py", "--sync-config"])
+        show_result(result, "同步日志")
+        st.session_state.editor_key = st.session_state.get("editor_key", 0) + 1
 
     config_path = Path("docs/邮件配置表.xlsx")
     if config_path.exists():
@@ -212,8 +234,14 @@ with tab_send:
     else:
         st.warning("未找到 docs/邮件配置表.xlsx，请先点击「同步邮件配置表」")
 
-    dry_run_send = st.checkbox("先预检", value=False, key="send_dry_run")
-    if st.button("开始发送", type="primary"):
+    st.divider()
+    send_btn_col, send_chk_col = st.columns([1, 5])
+    with send_btn_col:
+        start_send = st.button("开始发送", type="primary")
+    with send_chk_col:
+        dry_run_send = st.checkbox("先预检", value=False, key="send_dry_run")
+
+    if start_send:
         args = ["send_xhs_daily_emails.py"]
         if dry_run_send:
             args.append("--dry-run")

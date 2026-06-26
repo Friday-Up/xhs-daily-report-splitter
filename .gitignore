@@ -19,3 +19,6 @@ streamlit.log
 
 # macOS
 .DS_Store
+
+# 自动截图产物
+screenshots/
