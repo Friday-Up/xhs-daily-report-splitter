@@ -32,6 +32,14 @@ import smtplib
 import sys
 import time
 import zipfile
+
+# Windows 中文控制台默认 GBK，重配 stdout/stderr 为 UTF-8 避免 UnicodeEncodeError
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except (AttributeError, OSError):
+    pass
+
 from dataclasses import dataclass
 from datetime import datetime
 from email import encoders

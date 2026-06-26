@@ -38,6 +38,7 @@ def run_script(args: list) -> subprocess.CompletedProcess:
         [sys.executable] + args,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         cwd=Path(__file__).parent,
     )
 
