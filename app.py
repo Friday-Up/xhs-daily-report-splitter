@@ -1,5 +1,6 @@
 import glob
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +13,22 @@ os.chdir(Path(__file__).parent)
 st.set_page_config(page_title="小红书广告日报工具", layout="wide")
 
 st.title("📊 小红书广告日报工具")
+
+
+def clean_runtime_artifacts() -> None:
+    """首次加载时清理运行时产物，避免跨会话堆积。"""
+    if st.session_state.get("_runtime_cleaned"):
+        return
+    upload_dir = Path("runtime/uploads")
+    if upload_dir.exists():
+        shutil.rmtree(upload_dir, ignore_errors=True)
+    log_path = Path("streamlit.log")
+    if log_path.exists():
+        log_path.write_text("")
+    st.session_state["_runtime_cleaned"] = True
+
+
+clean_runtime_artifacts()
 
 tab_split, tab_send = st.tabs(["拆分日报", "发送邮件"])
 
@@ -59,10 +76,9 @@ def open_file_location(path: str) -> None:
 
 
 def file_selector_card(label: str, patterns: list, upload_key: str, upload_dir: Path):
-    """渲染一个文件选择卡片：docs 下拉选择 + 可折叠的上传覆盖。"""
+    """渲染一个文件选择卡片：docs 下拉选择 + 直接上传覆盖。"""
     matched = find_files(patterns)
     override_key = f"{upload_key}_override"
-    show_upload_key = f"{upload_key}_show_upload"
     upload_path = st.session_state.get(override_key)
 
     with st.container(border=True):
@@ -71,7 +87,7 @@ def file_selector_card(label: str, patterns: list, upload_key: str, upload_dir: 
         # 下拉选择（若已有上传覆盖则禁用交互但保留展示）
         selected = None
         if matched:
-            col_select, col_open = st.columns([8, 1])
+            col_select, col_open = st.columns([7, 1.5])
             with col_select:
                 selected = st.selectbox(
                     label,
@@ -82,7 +98,7 @@ def file_selector_card(label: str, patterns: list, upload_key: str, upload_dir: 
                     disabled=bool(upload_path),
                 )
             with col_open:
-                if st.button("📂", key=f"{upload_key}_open", help="打开文件位置"):
+                if st.button("打开", key=f"{upload_key}_open", help="打开文件位置"):
                     open_file_location(upload_path or selected)
         else:
             st.caption(f"docs/ 未匹配到 {label}，请直接上传")
@@ -96,25 +112,15 @@ def file_selector_card(label: str, patterns: list, upload_key: str, upload_dir: 
                 st.session_state[override_key] = None
                 st.rerun()
         else:
-            show_upload = st.session_state.get(show_upload_key, False)
-            if not show_upload:
-                if st.button("⬆️ 上传", key=f"{upload_key}_toggle", help="上传文件覆盖"):
-                    st.session_state[show_upload_key] = True
-                    st.rerun()
-            else:
-                uploaded = st.file_uploader(
-                    "上传覆盖",
-                    type=["xlsx", "csv"],
-                    key=f"{upload_key}_upload",
-                    label_visibility="collapsed",
-                )
-                if uploaded:
-                    st.session_state[override_key] = save_uploaded_file(uploaded, upload_dir)
-                    st.session_state[show_upload_key] = False
-                    st.rerun()
-                if st.button("取消", key=f"{upload_key}_cancel"):
-                    st.session_state[show_upload_key] = False
-                    st.rerun()
+            uploaded = st.file_uploader(
+                "上传覆盖",
+                type=["xlsx", "csv"],
+                key=f"{upload_key}_upload",
+                label_visibility="collapsed",
+            )
+            if uploaded:
+                st.session_state[override_key] = save_uploaded_file(uploaded, upload_dir)
+                st.rerun()
 
 
         return effective
@@ -151,11 +157,7 @@ with tab_split:
         project = file_selector_card("📋 项目清单", ["*项目*", "*清单*"], "project", upload_dir)
 
     st.divider()
-    btn_col, chk_col = st.columns([1, 5])
-    with btn_col:
-        start_split = st.button("开始拆分", type="primary")
-    with chk_col:
-        dry_run = st.checkbox("先预检", value=False, key="split_dry_run")
+    start_split = st.button("开始拆分", type="primary")
 
     if start_split:
         if not source or not template or not project:
@@ -168,8 +170,6 @@ with tab_split:
                 "--output-dir", "拆分结果",
                 "--project-file", project,
             ]
-            if dry_run:
-                args.append("--dry-run")
 
             with st.spinner("正在拆分..."):
                 result = run_script(args)
@@ -180,7 +180,7 @@ with tab_send:
     st.header("发送邮件")
     st.info("先在 docs/ 邮件配置表.xlsx 维护收件人/抄送人/是否发送")
 
-    top_col1, top_col2 = st.columns([1, 3])
+    top_col1, top_col2 = st.columns([1.5, 3])
     with top_col1:
         sync_clicked = st.button("同步邮件配置表")
     with top_col2:
@@ -210,7 +210,13 @@ with tab_send:
                     }
                     for c in configs
                 ]
-                st.subheader("当前配置表（可直接编辑）")
+                cfg_col, open_col = st.columns([18, 1])
+                with cfg_col:
+                    st.subheader("当前配置表")
+                    st.caption("可直接编辑")
+                with open_col:
+                    if st.button("打开", key="open_mail_config", help="打开邮件配置表所在位置"):
+                        open_file_location(config_path)
                 editor_key = st.session_state.get("editor_key", 0)
                 edited = st.data_editor(
                     data,
@@ -235,11 +241,8 @@ with tab_send:
         st.warning("未找到 docs/邮件配置表.xlsx，请先点击「同步邮件配置表」")
 
     st.divider()
-    send_btn_col, send_chk_col = st.columns([1, 5])
-    with send_btn_col:
-        start_send = st.button("开始发送", type="primary")
-    with send_chk_col:
-        dry_run_send = st.checkbox("先预检", value=False, key="send_dry_run")
+    dry_run_send = st.checkbox("先预检（只检查不实际发送）", value=False, key="send_dry_run")
+    start_send = st.button("开始发送", type="primary")
 
     if start_send:
         args = ["send_xhs_daily_emails.py"]

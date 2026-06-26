@@ -22,3 +22,9 @@ streamlit.log
 
 # 自动截图产物
 screenshots/
+
+# Claude 编辑器本地配置
+.claude/
+
+# 文档不上传
+docs/

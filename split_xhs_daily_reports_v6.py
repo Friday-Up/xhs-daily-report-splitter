@@ -878,6 +878,14 @@ def main() -> None:
     output_dir = Path(args.output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    # 清理旧的拆分产物，避免输出目录堆积
+    for f in output_dir.glob("*.xlsx"):
+        f.unlink()
+    for csv_name in ["项目拆分清单.csv", "未匹配项目.csv", "重复项目.csv"]:
+        csv_path = output_dir / csv_name
+        if csv_path.exists():
+            csv_path.unlink()
+
     if not source_path.exists():
         raise FileNotFoundError(source_path)
     if not template_path.exists():
