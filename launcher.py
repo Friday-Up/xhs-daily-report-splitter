@@ -6,6 +6,13 @@ import os
 import subprocess
 import sys
 
+# Windows 中文控制台默认 GBK，重配 stdout/stderr 为 UTF-8 避免 UnicodeEncodeError
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except (AttributeError, OSError):
+    pass
+
 SPLIT_SCRIPT = "split_xhs_daily_reports_v6.py"
 SEND_SCRIPT = "send_xhs_daily_emails.py"
 
