@@ -328,7 +328,7 @@ def find_attachment(project: str, hint: str, output_dir: Path) -> Optional[Path]
 
 
 def load_dotenv(path: Path = Path(".env")) -> None:
-    """轻量读取 .env 文件到环境变量（不覆盖已有值）。"""
+    """轻量读取 .env 文件到环境变量。"""
     if not path.exists():
         return
     with open(path, "r", encoding="utf-8") as f:
@@ -339,15 +339,16 @@ def load_dotenv(path: Path = Path(".env")) -> None:
             key, value = line.split("=", 1)
             key = key.strip()
             value = value.strip().strip('"').strip("'")
-            if key and key not in os.environ:
+            if key:
                 os.environ[key] = value
 
 
 def resolve_credential(args, env_key: str, arg_value: Optional[str], default: str = "") -> str:
-    """命令行参数 > 环境变量 > 默认值。"""
+    """命令行参数 > 环境变量 > 默认值（空字符串视为未设置）。"""
     if arg_value:
         return arg_value
-    return os.environ.get(env_key, default)
+    env_value = os.environ.get(env_key, "")
+    return env_value if env_value else default
 
 
 def send_one_email(
