@@ -71,8 +71,13 @@ st.markdown(
     <style>
     [data-testid="stSidebarCollapsedControl"] button,
     [data-testid="stSidebarCollapseButton"] button {
-        color: transparent;
+        opacity: 1 !important;
+        color: transparent !important;
         position: relative;
+    }
+    [data-testid="stSidebarCollapsedControl"] button svg,
+    [data-testid="stSidebarCollapseButton"] button svg {
+        opacity: 1 !important;
     }
     [data-testid="stSidebarCollapsedControl"] button::before,
     [data-testid="stSidebarCollapseButton"] button::before {
@@ -83,6 +88,7 @@ st.markdown(
         transform: translate(-50%, -50%);
         color: #262730;
         font-size: 1.2rem;
+        opacity: 1 !important;
     }
     </style>
     """,
