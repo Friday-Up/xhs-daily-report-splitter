@@ -15,6 +15,42 @@ st.set_page_config(page_title="小红书广告日报工具", layout="wide")
 st.title("📊 小红书广告日报工具")
 
 
+def load_env_dict(path: Path = Path(".env")) -> dict:
+    """读取 .env 为字典。"""
+    env = {}
+    if not path.exists():
+        return env
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, value = stripped.split("=", 1)
+            env[key.strip()] = value.strip().strip('"').strip("'")
+    return env
+
+
+def save_env_updates(updates: dict, path: Path = Path(".env")) -> None:
+    """更新 .env 中的指定键，保留其他内容。"""
+    lines = []
+    existing = set()
+    if path.exists():
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                stripped = line.strip()
+                if stripped and not stripped.startswith("#") and "=" in stripped:
+                    key = stripped.split("=", 1)[0].strip()
+                    if key in updates:
+                        existing.add(key)
+                        lines.append(f'{key}="{updates[key]}"\n')
+                        continue
+                lines.append(line)
+    for key, value in updates.items():
+        if key not in existing:
+            lines.append(f'{key}="{value}"\n')
+    path.write_text("".join(lines), encoding="utf-8")
+
+
 def clean_runtime_artifacts() -> None:
     """首次加载时清理运行时产物，避免跨会话堆积。"""
     if st.session_state.get("_runtime_cleaned"):
@@ -29,6 +65,22 @@ def clean_runtime_artifacts() -> None:
 
 
 clean_runtime_artifacts()
+
+with st.sidebar:
+    with st.expander("✉️ 修改邮箱配置"):
+        env = load_env_dict()
+        mail_user = st.text_input("SMTP 登录账号", value=env.get("XHS_MAIL_USER", ""), key="sidebar_mail_user")
+        mail_pass = st.text_input("SMTP 登录密码", value=env.get("XHS_MAIL_PASS", ""), key="sidebar_mail_pass")
+        mail_sender = st.text_input("发件人邮箱", value=env.get("XHS_MAIL_SENDER", ""), key="sidebar_mail_sender")
+        st.caption("可留空，默认与 SMTP 登录账号一致")
+        if st.button("保存设置", key="sidebar_save_mail"):
+            save_env_updates({
+                "XHS_MAIL_USER": mail_user,
+                "XHS_MAIL_PASS": mail_pass,
+                "XHS_MAIL_SENDER": mail_sender,
+            })
+            st.success("邮箱设置已保存")
+    st.divider()
 
 tab_split, tab_send = st.tabs(["拆分日报", "发送邮件"])
 
