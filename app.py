@@ -245,11 +245,16 @@ with tab_split:
         key="start_split_btn",
     )
 
+    if "split_result" in st.session_state:
+        show_result(st.session_state.split_result)
+
     if start_split:
         if not source or not template or not project:
             st.warning("请选择/上传完整的大日报、模板、项目清单")
         else:
             st.session_state.split_running = True
+            if "split_result" in st.session_state:
+                del st.session_state.split_result
             st.rerun()
 
     if st.session_state.split_running:
@@ -263,7 +268,7 @@ with tab_split:
 
         with st.spinner("正在拆分..."):
             result = run_script(args)
-        show_result(result)
+        st.session_state.split_result = result
         st.session_state.split_running = False
         st.rerun()
 
@@ -285,14 +290,19 @@ with tab_send:
     with top_col2:
         st.caption("从拆分结果自动同步项目，仅需维护收件人/抄送人/是否发送")
 
+    if "sync_result" in st.session_state:
+        show_result(st.session_state.sync_result, "同步日志")
+
     if sync_clicked:
         st.session_state.sync_config_running = True
+        if "sync_result" in st.session_state:
+            del st.session_state.sync_result
         st.rerun()
 
     if st.session_state.sync_config_running:
         with st.spinner("正在同步..."):
             result = run_script(["send_xhs_daily_emails.py", "--sync-config"])
-        show_result(result, "同步日志")
+        st.session_state.sync_result = result
         st.session_state.editor_key = st.session_state.get("editor_key", 0) + 1
         st.session_state.sync_config_running = False
         st.rerun()
@@ -357,8 +367,13 @@ with tab_send:
         key="start_send_btn",
     )
 
+    if "send_result" in st.session_state:
+        show_result(st.session_state.send_result)
+
     if start_send:
         st.session_state.send_running = True
+        if "send_result" in st.session_state:
+            del st.session_state.send_result
         st.rerun()
 
     if st.session_state.send_running:
@@ -368,6 +383,6 @@ with tab_send:
 
         with st.spinner("正在发送..."):
             result = run_script(args)
-        show_result(result)
+        st.session_state.send_result = result
         st.session_state.send_running = False
         st.rerun()
