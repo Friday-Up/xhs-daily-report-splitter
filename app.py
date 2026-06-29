@@ -235,23 +235,36 @@ with tab_split:
         project = file_selector_card("📋 项目清单", ["*项目*", "*清单*"], "project", upload_dir)
 
     st.divider()
-    start_split = st.button("开始拆分", type="primary")
+    if "split_running" not in st.session_state:
+        st.session_state.split_running = False
+
+    start_split = st.button(
+        "开始拆分",
+        type="primary",
+        disabled=st.session_state.split_running,
+        key="start_split_btn",
+    )
 
     if start_split:
         if not source or not template or not project:
             st.warning("请选择/上传完整的大日报、模板、项目清单")
         else:
-            args = [
-                "split_xhs_daily_reports_v6.py",
-                "--source", source,
-                "--template", template,
-                "--output-dir", "拆分结果",
-                "--project-file", project,
-            ]
+            st.session_state.split_running = True
+            st.rerun()
 
-            with st.spinner("正在拆分..."):
-                result = run_script(args)
-            show_result(result)
+    if st.session_state.split_running:
+        args = [
+            "split_xhs_daily_reports_v6.py",
+            "--source", source,
+            "--template", template,
+            "--output-dir", "拆分结果",
+            "--project-file", project,
+        ]
+
+        with st.spinner("正在拆分..."):
+            result = run_script(args)
+        show_result(result)
+        st.session_state.split_running = False
 
 
 with tab_send:
@@ -260,15 +273,27 @@ with tab_send:
 
     top_col1, top_col2 = st.columns([1.5, 3])
     with top_col1:
-        sync_clicked = st.button("同步邮件配置表")
+        if "sync_config_running" not in st.session_state:
+            st.session_state.sync_config_running = False
+
+        sync_clicked = st.button(
+            "同步邮件配置表",
+            disabled=st.session_state.sync_config_running,
+            key="sync_config_btn",
+        )
     with top_col2:
         st.caption("从拆分结果自动同步项目，仅需维护收件人/抄送人/是否发送")
 
     if sync_clicked:
+        st.session_state.sync_config_running = True
+        st.rerun()
+
+    if st.session_state.sync_config_running:
         with st.spinner("正在同步..."):
             result = run_script(["send_xhs_daily_emails.py", "--sync-config"])
         show_result(result, "同步日志")
         st.session_state.editor_key = st.session_state.get("editor_key", 0) + 1
+        st.session_state.sync_config_running = False
 
     config_path = Path("docs/邮件配置表.xlsx")
     if config_path.exists():
@@ -320,9 +345,21 @@ with tab_send:
 
     st.divider()
     dry_run_send = st.checkbox("先预检（只检查不实际发送）", value=False, key="send_dry_run")
-    start_send = st.button("开始发送", type="primary")
+    if "send_running" not in st.session_state:
+        st.session_state.send_running = False
+
+    start_send = st.button(
+        "开始发送",
+        type="primary",
+        disabled=st.session_state.send_running,
+        key="start_send_btn",
+    )
 
     if start_send:
+        st.session_state.send_running = True
+        st.rerun()
+
+    if st.session_state.send_running:
         args = ["send_xhs_daily_emails.py"]
         if dry_run_send:
             args.append("--dry-run")
@@ -330,3 +367,4 @@ with tab_send:
         with st.spinner("正在发送..."):
             result = run_script(args)
         show_result(result)
+        st.session_state.send_running = False
