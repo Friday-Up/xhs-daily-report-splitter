@@ -265,6 +265,7 @@ with tab_split:
             result = run_script(args)
         show_result(result)
         st.session_state.split_running = False
+        st.rerun()
 
 
 with tab_send:
@@ -294,6 +295,7 @@ with tab_send:
         show_result(result, "同步日志")
         st.session_state.editor_key = st.session_state.get("editor_key", 0) + 1
         st.session_state.sync_config_running = False
+        st.rerun()
 
     config_path = Path("docs/邮件配置表.xlsx")
     if config_path.exists():
@@ -368,3 +370,4 @@ with tab_send:
             result = run_script(args)
         show_result(result)
         st.session_state.send_running = False
+        st.rerun()
