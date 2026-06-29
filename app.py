@@ -26,7 +26,7 @@ def load_env_dict(path: Path = Path(".env")) -> dict:
             if not stripped or stripped.startswith("#") or "=" not in stripped:
                 continue
             key, value = stripped.split("=", 1)
-            env[key.strip()] = value.strip().strip('"').strip("'")
+            env[key.strip()] = value.strip().strip('"').strip("'").replace('\\"', '"')
     return env
 
 
@@ -42,12 +42,14 @@ def save_env_updates(updates: dict, path: Path = Path(".env")) -> None:
                     key = stripped.split("=", 1)[0].strip()
                     if key in updates:
                         existing.add(key)
-                        lines.append(f'{key}="{updates[key]}"\n')
+                        escaped = str(updates[key]).replace('"', '\\"')
+                        lines.append(f'{key}="{escaped}"\n')
                         continue
                 lines.append(line)
     for key, value in updates.items():
         if key not in existing:
-            lines.append(f'{key}="{value}"\n')
+            escaped = str(value).replace('"', '\\"')
+            lines.append(f'{key}="{escaped}"\n')
     path.write_text("".join(lines), encoding="utf-8")
 
 
@@ -69,26 +71,20 @@ clean_runtime_artifacts()
 st.markdown(
     """
     <style>
+    [data-testid="stSidebarCollapsedControl"],
+    [data-testid="stSidebarCollapseButton"] {
+        opacity: 1 !important;
+    }
     [data-testid="stSidebarCollapsedControl"] button,
     [data-testid="stSidebarCollapseButton"] button {
         opacity: 1 !important;
-        color: transparent !important;
-        position: relative;
+        color: #262730 !important;
     }
     [data-testid="stSidebarCollapsedControl"] button svg,
     [data-testid="stSidebarCollapseButton"] button svg {
         opacity: 1 !important;
-    }
-    [data-testid="stSidebarCollapsedControl"] button::before,
-    [data-testid="stSidebarCollapseButton"] button::before {
-        content: "⚙️";
-        position: absolute;
-        left: 50%;
-        top: 50%;
-        transform: translate(-50%, -50%);
-        color: #262730;
-        font-size: 1.2rem;
-        opacity: 1 !important;
+        color: #262730 !important;
+        fill: #262730 !important;
     }
     </style>
     """,
@@ -99,7 +95,7 @@ with st.sidebar:
     st.header("⚙️ 邮箱设置")
     env = load_env_dict()
     mail_user = st.text_input("SMTP 登录账号", value=env.get("XHS_MAIL_USER", ""), key="sidebar_mail_user")
-    mail_pass = st.text_input("SMTP 登录密码", value=env.get("XHS_MAIL_PASS", ""), key="sidebar_mail_pass")
+    mail_pass = st.text_input("SMTP 登录密码", value=env.get("XHS_MAIL_PASS", ""), type="password", key="sidebar_mail_pass")
     mail_sender = st.text_input("发件人邮箱", value=env.get("XHS_MAIL_SENDER", ""), key="sidebar_mail_sender")
     st.caption("可留空，默认与 SMTP 登录账号一致")
     if st.button("保存设置", key="sidebar_save_mail"):
