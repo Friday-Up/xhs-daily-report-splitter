@@ -12,7 +12,7 @@ os.chdir(Path(__file__).parent)
 
 st.set_page_config(page_title="小红书广告日报工具", layout="wide")
 
-st.title("📊 小红书广告日报工具")
+st.title("📊 广告小红书日报工具")
 
 
 def load_env_dict(path: Path = Path(".env")) -> dict:
