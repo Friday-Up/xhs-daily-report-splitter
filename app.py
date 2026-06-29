@@ -248,7 +248,7 @@ with tab_split:
     if "split_result" in st.session_state:
         show_result(st.session_state.split_result)
 
-    if start_split:
+    if start_split and not st.session_state.split_running:
         if not source or not template or not project:
             st.warning("请选择/上传完整的大日报、模板、项目清单")
         else:
@@ -258,18 +258,20 @@ with tab_split:
             st.rerun()
 
     if st.session_state.split_running:
-        args = [
-            "split_xhs_daily_reports_v6.py",
-            "--source", source,
-            "--template", template,
-            "--output-dir", "拆分结果",
-            "--project-file", project,
-        ]
+        try:
+            args = [
+                "split_xhs_daily_reports_v6.py",
+                "--source", source,
+                "--template", template,
+                "--output-dir", "拆分结果",
+                "--project-file", project,
+            ]
 
-        with st.spinner("正在拆分..."):
-            result = run_script(args)
-        st.session_state.split_result = result
-        st.session_state.split_running = False
+            with st.spinner("正在拆分..."):
+                result = run_script(args)
+            st.session_state.split_result = result
+        finally:
+            st.session_state.split_running = False
         st.rerun()
 
 
@@ -293,18 +295,20 @@ with tab_send:
     if "sync_result" in st.session_state:
         show_result(st.session_state.sync_result, "同步日志")
 
-    if sync_clicked:
+    if sync_clicked and not st.session_state.sync_config_running:
         st.session_state.sync_config_running = True
         if "sync_result" in st.session_state:
             del st.session_state.sync_result
         st.rerun()
 
     if st.session_state.sync_config_running:
-        with st.spinner("正在同步..."):
-            result = run_script(["send_xhs_daily_emails.py", "--sync-config"])
-        st.session_state.sync_result = result
-        st.session_state.editor_key = st.session_state.get("editor_key", 0) + 1
-        st.session_state.sync_config_running = False
+        try:
+            with st.spinner("正在同步..."):
+                result = run_script(["send_xhs_daily_emails.py", "--sync-config"])
+            st.session_state.sync_result = result
+            st.session_state.editor_key = st.session_state.get("editor_key", 0) + 1
+        finally:
+            st.session_state.sync_config_running = False
         st.rerun()
 
     config_path = Path("docs/邮件配置表.xlsx")
@@ -370,19 +374,21 @@ with tab_send:
     if "send_result" in st.session_state:
         show_result(st.session_state.send_result)
 
-    if start_send:
+    if start_send and not st.session_state.send_running:
         st.session_state.send_running = True
         if "send_result" in st.session_state:
             del st.session_state.send_result
         st.rerun()
 
     if st.session_state.send_running:
-        args = ["send_xhs_daily_emails.py"]
-        if dry_run_send:
-            args.append("--dry-run")
+        try:
+            args = ["send_xhs_daily_emails.py"]
+            if dry_run_send:
+                args.append("--dry-run")
 
-        with st.spinner("正在发送..."):
-            result = run_script(args)
-        st.session_state.send_result = result
-        st.session_state.send_running = False
+            with st.spinner("正在发送..."):
+                result = run_script(args)
+            st.session_state.send_result = result
+        finally:
+            st.session_state.send_running = False
         st.rerun()
