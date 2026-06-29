@@ -10,7 +10,7 @@ import streamlit as st
 # 确保工作目录是脚本所在目录
 os.chdir(Path(__file__).parent)
 
-st.set_page_config(page_title="小红书广告日报工具", layout="wide")
+st.set_page_config(page_title="广告小红书日报工具", layout="wide")
 
 st.title("📊 广告小红书日报工具")
 
