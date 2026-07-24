@@ -5,10 +5,10 @@
 
 核心逻辑：
 1. 从大日报【汇总数据源】按 D 列【归属项目】筛选数据；
-2. 使用小日报 Excel 作为模板，只替换模板中的【汇总数据源】sheet；
-3. 其他 sheet、公式、透视表、样式、文件结构尽量保留；
-4. 推荐使用 --project-file 维护有效项目清单，只输出清单里的有效项目；
-5. 支持用 .xlsx 维护有效项目清单；
+2. 【投放规划数据】【项目进度】【笔记对照】同步只保留当前项目关联数据；
+3. 项目进度公式改为当前文件内部引用，移除模板中的旧大日报外链；
+4. 透视表筛选保留当前项目，清空旧结果和记录缓存，打开后从当前数据刷新；
+5. 推荐使用 --project-file 维护有效项目清单，只输出清单里的有效项目；
 6. 自动输出匹配/缺失/重复项目检查结果，便于业务维护项目表。
 
 依赖：Python 3.9+，只使用标准库，无需 pandas/openpyxl。
@@ -26,8 +26,10 @@ import csv
 import hashlib
 import html
 import json
+import posixpath
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -41,13 +43,36 @@ except (AttributeError, OSError):
     pass
 
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
 from xml.sax.saxutils import escape
 
 VERSION = "v6"
 SHEET_NAME = "汇总数据源"
+PLAN_SHEET_NAME = "投放规划数据"
+PROGRESS_SHEET_NAME = "项目进度"
+NOTE_SHEET_NAME = "笔记对照"
+SPLIT_REPORT_FILENAMES = (
+    "项目拆分清单.csv",
+    "未匹配项目.csv",
+    "重复项目.csv",
+)
+
+
+@contextmanager
+def resilient_temp_directory(
+    prefix: str,
+    parent: Path,
+) -> Iterator[Path]:
+    """Do not let a Windows file lock hide the original processing error."""
+    path = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
 
 # 大日报与小日报模板【汇总数据源】列结构一致（A-AO，共 41 列），1:1 直接复制。
 SOURCE_TO_TARGET = list(zip(range(1, 42), range(1, 42)))
@@ -61,10 +86,18 @@ NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
 CELL_RE = re.compile(rb'<c\b([^>]*)\br="([A-Z]+)([0-9]+)"([^>]*)>(.*?)</c>', re.S)
+CELL_TOKEN_RE = re.compile(rb'<c\b[^>]*(?:/>|>.*?</c>)', re.S)
 V_RE = re.compile(rb'<v>(.*?)</v>', re.S)
 INLINE_T_RE = re.compile(rb'<is>.*?<t[^>]*>(.*?)</t>.*?</is>', re.S)
 S_ATTR_RE = re.compile(rb'\bs="([0-9]+)"')
 ROWNUM_RE = re.compile(rb'\br="([0-9]+)"')
+FORMULA_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])"
+    r"(?P<prefix>(?:'(?:[^']|'')+'|"
+    r"\[[^\]]+\][A-Za-z0-9_\u4e00-\u9fff]+|"
+    r"[A-Za-z0-9_\u4e00-\u9fff]+)!)?"
+    r"(?P<ref>\$?[A-Z]{1,3}:\$?[A-Z]{1,3}|\$?[A-Z]{1,3}\$?\d+)"
+)
 
 FALSE_STATUS = {"否", "无效", "停用", "不启用", "禁用", "false", "0", "no", "n", "inactive", "disabled"}
 PROJECT_HEADER_CANDIDATES = {"项目名", "项目名称", "归属项目", "project", "project_name", "name"}
@@ -77,6 +110,32 @@ class ProjectFilter:
     ordered: List[str]
     duplicates: List[str]
     source_file: Optional[Path] = None
+
+
+@dataclass
+class ProjectData:
+    project: str
+    summary_rows: Path
+    summary_count: int
+    note_ids: Set[str]
+    planning_rows: Optional[Path] = None
+    planning_count: int = 0
+    note_rows: Optional[Path] = None
+    note_count: int = 0
+
+
+@dataclass
+class ProgressCell:
+    source_col: int
+    value: object
+    cell_type: Optional[str]
+    formula: Optional[str]
+
+
+@dataclass
+class ProgressRow:
+    row_num: int
+    cells: List[ProgressCell]
 
 
 def col_to_num(col: bytes | str) -> int:
@@ -237,6 +296,12 @@ def parse_needed_cells(row_xml: bytes, shared_strings: List[str], needed_cols: S
             continue
 
         col = col_to_num(attrs[col_start:col_end])
+        if attrs.rstrip().endswith(b"/"):
+            if col in needed_cols:
+                values[col] = None
+            pos = tag_end + 1
+            continue
+
         cell_end = row_xml.find(b"</c>", tag_end)
         if cell_end == -1:
             break
@@ -245,6 +310,202 @@ def parse_needed_cells(row_xml: bytes, shared_strings: List[str], needed_cols: S
             values[col] = decode_cell_value(attrs, row_xml[tag_end + 1:cell_end], shared_strings)
         pos = cell_end + 4
     return values
+
+
+def cell_token_col(cell_xml: bytes) -> int:
+    match = re.search(rb'\br="([A-Z]+)\d+"', cell_xml[:200])
+    return col_to_num(match.group(1)) if match else 0
+
+
+def filter_row_cells(row_xml: bytes, start_col: int, end_col: int) -> bytes:
+    tag_end = row_xml.find(b">")
+    if tag_end == -1:
+        return row_xml
+    cells = [
+        token.group(0)
+        for token in CELL_TOKEN_RE.finditer(row_xml)
+        if start_col <= cell_token_col(token.group(0)) <= end_col
+    ]
+    return row_xml[:tag_end + 1] + b"".join(cells) + b"</row>"
+
+
+def find_header_layout(
+    sheet_xml: bytes,
+    shared_strings: List[str],
+    header_name: str,
+    leading_columns: int,
+    column_count: int,
+) -> Tuple[int, int]:
+    for row_match in re.finditer(rb'<row\b.*?</row>', sheet_xml, re.S):
+        row_xml = row_match.group(0)
+        values = parse_needed_cells(row_xml, shared_strings, set(range(1, 512)))
+        for col, value in values.items():
+            if str(value or "").strip() == header_name:
+                row_num_match = ROWNUM_RE.search(row_xml[:200])
+                if not row_num_match:
+                    break
+                start_col = col - leading_columns
+                if start_col < 1:
+                    raise ValueError(f"sheet 表头【{header_name}】位置异常")
+                return int(row_num_match.group(1)), start_col
+    raise ValueError(f"sheet 中未找到表头【{header_name}】")
+
+
+def split_cell_reference(ref: str) -> Tuple[str, str, str, str]:
+    match = re.fullmatch(r"(\$?)([A-Z]{1,3})(\$?)(\d+)", ref)
+    if not match:
+        raise ValueError(f"无效单元格引用：{ref}")
+    return match.groups()
+
+
+def shift_column_reference(ref: str, delta_col: int, respect_absolute: bool) -> str:
+    absolute, column = ("$", ref[1:]) if ref.startswith("$") else ("", ref)
+    if respect_absolute and absolute:
+        return ref
+    shifted = col_to_num(column) + delta_col
+    if shifted < 1:
+        raise ValueError(f"公式列引用越界：{ref}，偏移 {delta_col}")
+    return absolute + num_to_col(shifted)
+
+
+def shift_formula_reference(ref: str, delta_col: int, delta_row: int, respect_absolute: bool) -> str:
+    if ":" in ref and not any(ch.isdigit() for ch in ref):
+        left, right = ref.split(":", 1)
+        return (
+            shift_column_reference(left, delta_col, respect_absolute)
+            + ":"
+            + shift_column_reference(right, delta_col, respect_absolute)
+        )
+
+    abs_col, column, abs_row, row_text = split_cell_reference(ref)
+    col_delta = 0 if respect_absolute and abs_col else delta_col
+    row_delta = 0 if respect_absolute and abs_row else delta_row
+    new_col = col_to_num(column) + col_delta
+    new_row = int(row_text) + row_delta
+    if new_col < 1 or new_row < 1:
+        raise ValueError(f"公式引用越界：{ref}")
+    return f"{abs_col}{num_to_col(new_col)}{abs_row}{new_row}"
+
+
+def relocate_progress_reference(ref: str, delta_col: int, delta_row: int) -> str:
+    """Move a project-progress block while preserving absolute row anchors."""
+    if ":" in ref and not any(ch.isdigit() for ch in ref):
+        left, right = ref.split(":", 1)
+        return (
+            shift_column_reference(left, delta_col, respect_absolute=False)
+            + ":"
+            + shift_column_reference(right, delta_col, respect_absolute=False)
+        )
+
+    abs_col, column, abs_row, row_text = split_cell_reference(ref)
+    new_col = col_to_num(column) + delta_col
+    new_row = int(row_text) + (0 if abs_row else delta_row)
+    if new_col < 1 or new_row < 1:
+        raise ValueError(f"项目进度公式引用越界：{ref}")
+    return f"{abs_col}{num_to_col(new_col)}{abs_row}{new_row}"
+
+
+def formula_sheet_name(prefix: Optional[str]) -> Optional[str]:
+    if not prefix:
+        return None
+    name = prefix[:-1]
+    if name.startswith("'") and name.endswith("'"):
+        name = name[1:-1].replace("''", "'")
+    if "]" in name:
+        name = name.rsplit("]", 1)[1]
+    return name
+
+
+def transform_formula_code(formula: str, transform) -> str:
+    """Apply a reference transform outside Excel double-quoted literals."""
+    parts: List[str] = []
+    code_start = 0
+    index = 0
+    while index < len(formula):
+        if formula[index] != '"':
+            index += 1
+            continue
+
+        parts.append(transform(formula[code_start:index]))
+        literal_start = index
+        index += 1
+        while index < len(formula):
+            if formula[index] != '"':
+                index += 1
+                continue
+            if index + 1 < len(formula) and formula[index + 1] == '"':
+                index += 2
+                continue
+            index += 1
+            break
+        parts.append(formula[literal_start:index])
+        code_start = index
+    parts.append(transform(formula[code_start:]))
+    return "".join(parts)
+
+
+def localize_formula_prefix(prefix: str, sheet_name: Optional[str]) -> str:
+    if sheet_name in {
+        SHEET_NAME,
+        PLAN_SHEET_NAME,
+        PROGRESS_SHEET_NAME,
+        NOTE_SHEET_NAME,
+    } and "[" in prefix:
+        return f"{sheet_name}!"
+    return prefix
+
+
+def translate_shared_formula(formula: str, delta_col: int, delta_row: int) -> str:
+    def replace(match: re.Match) -> str:
+        prefix = match.group("prefix") or ""
+        shifted = shift_formula_reference(
+            match.group("ref"),
+            delta_col,
+            delta_row,
+            respect_absolute=True,
+        )
+        return prefix + shifted
+
+    return transform_formula_code(
+        formula,
+        lambda code: FORMULA_REF_RE.sub(replace, code),
+    )
+
+
+def translate_progress_formula(
+    formula: str,
+    progress_col_offset: int,
+    planning_col_offset: int,
+    progress_row_offset: int = 0,
+) -> str:
+    offsets = {
+        None: progress_col_offset,
+        PROGRESS_SHEET_NAME: progress_col_offset,
+        PLAN_SHEET_NAME: planning_col_offset,
+        SHEET_NAME: 0,
+        NOTE_SHEET_NAME: 0,
+    }
+
+    def replace(match: re.Match) -> str:
+        prefix = match.group("prefix") or ""
+        sheet_name = formula_sheet_name(match.group("prefix"))
+        delta_col = offsets.get(sheet_name, 0)
+        delta_row = (
+            progress_row_offset
+            if sheet_name in {None, PROGRESS_SHEET_NAME}
+            else 0
+        )
+        shifted = relocate_progress_reference(
+            match.group("ref"),
+            delta_col,
+            delta_row,
+        )
+        return localize_formula_prefix(prefix, sheet_name) + shifted
+
+    return transform_formula_code(
+        formula,
+        lambda code: FORMULA_REF_RE.sub(replace, code),
+    )
 
 
 def project_from_values(values_by_col: Dict[int, object]) -> str:
@@ -497,6 +758,78 @@ def write_project_reports(output_dir: Path, manifest_rows: List[List[object]], m
                 w.writerow([project, "项目清单中重复出现，脚本只保留第一次"])
 
 
+def publish_split_outputs(
+    staging_dir: Path,
+    output_dir: Path,
+    include_workbooks: bool,
+) -> None:
+    """Replace managed outputs, restoring the previous set if promotion fails."""
+    backup_dir = staging_dir.parent / "previous_outputs"
+    backup_dir.mkdir()
+
+    old_paths = [
+        output_dir / name
+        for name in SPLIT_REPORT_FILENAMES
+        if (output_dir / name).exists()
+    ]
+    new_paths = [
+        staging_dir / name
+        for name in SPLIT_REPORT_FILENAMES
+        if (staging_dir / name).exists()
+    ]
+    if include_workbooks:
+        new_workbooks = sorted(staging_dir.glob("*.xlsx"))
+        managed_names = {path.name for path in new_workbooks}
+        manifest_path = output_dir / "项目拆分清单.csv"
+        if manifest_path.exists():
+            with open(
+                manifest_path,
+                "r",
+                encoding="utf-8-sig",
+                newline="",
+            ) as manifest_file:
+                for row in csv.DictReader(manifest_file):
+                    filename = row.get("输出文件", "").strip()
+                    if filename and Path(filename).name == filename:
+                        managed_names.add(filename)
+        old_paths.extend(
+            output_dir / name
+            for name in sorted(managed_names)
+            if (output_dir / name).is_file()
+        )
+        new_paths.extend(new_workbooks)
+
+    moved_old: List[Tuple[Path, Path]] = []
+    moved_new: List[Tuple[Path, Path]] = []
+    try:
+        for old_path in old_paths:
+            backup_path = backup_dir / old_path.name
+            old_path.replace(backup_path)
+            moved_old.append((backup_path, old_path))
+        for new_path in new_paths:
+            final_path = output_dir / new_path.name
+            new_path.replace(final_path)
+            moved_new.append((final_path, new_path))
+    except Exception:
+        rollback_errors: List[str] = []
+        for final_path, staged_path in reversed(moved_new):
+            try:
+                final_path.replace(staged_path)
+            except Exception as exc:
+                rollback_errors.append(f"{final_path.name}: {exc}")
+        for backup_path, original_path in reversed(moved_old):
+            try:
+                backup_path.replace(original_path)
+            except Exception as exc:
+                rollback_errors.append(f"{original_path.name}: {exc}")
+        if rollback_errors:
+            raise RuntimeError(
+                "发布拆分结果失败，且旧文件回滚不完整："
+                + "；".join(rollback_errors)
+            )
+        raise
+
+
 def ordered_projects_from_counts(counts: Dict[str, int], project_filter: Optional[ProjectFilter]) -> List[str]:
     if project_filter is not None:
         return [project for project in project_filter.ordered if project in counts]
@@ -534,7 +867,12 @@ def scan_project_counts(source_path: Path, project_filter: Optional[ProjectFilte
     return matched
 
 
-def write_project_temp_files(source_path: Path, project_filter: Optional[ProjectFilter], temp_dir: Path, output_dir: Path) -> List[Tuple[str, Path, int]]:
+def write_project_temp_files(
+    source_path: Path,
+    project_filter: Optional[ProjectFilter],
+    temp_dir: Path,
+    output_dir: Path,
+) -> List[ProjectData]:
     shared_strings = load_shared_strings(source_path)
     sheet_path = get_sheet_path(source_path, SHEET_NAME)
     filter_set = project_filter.projects if project_filter else None
@@ -542,6 +880,7 @@ def write_project_temp_files(source_path: Path, project_filter: Optional[Project
     handles: Dict[str, object] = {}
     project_to_file: Dict[str, Path] = {}
     counts: Dict[str, int] = {}
+    note_ids: Dict[str, Set[str]] = {}
     scanned = 0
     t0 = time.time()
 
@@ -568,8 +907,12 @@ def write_project_temp_files(source_path: Path, project_filter: Optional[Project
                     project_to_file[project] = temp_dir / f"{digest}.jsonl"
                     handles[project] = open(project_to_file[project], "a", encoding="utf-8")
                     counts[project] = 0
+                    note_ids[project] = set()
                 handles[project].write(json.dumps(mapped_row, ensure_ascii=False, separators=(",", ":")) + "\n")
                 counts[project] += 1
+                note_id = values_by_col.get(12)
+                if note_id is not None and str(note_id).strip():
+                    note_ids[project].add(str(note_id).strip())
 
                 if scanned % 100000 == 0:
                     print(f"已扫描 {scanned} 行，用时 {time.time() - t0:.1f}s", file=sys.stderr, flush=True)
@@ -584,7 +927,165 @@ def write_project_temp_files(source_path: Path, project_filter: Optional[Project
         manifest_rows.append([p, "未匹配", 0, ""])
     write_project_reports(output_dir, manifest_rows, missing, project_filter.duplicates if project_filter else [])
 
-    return [(project, project_to_file[project], counts[project]) for project in ordered]
+    return [
+        ProjectData(
+            project=project,
+            summary_rows=project_to_file[project],
+            summary_count=counts[project],
+            note_ids=note_ids[project],
+        )
+        for project in ordered
+    ]
+
+
+def populate_planning_temp_files(
+    source_path: Path,
+    projects: List[ProjectData],
+    temp_dir: Path,
+) -> None:
+    by_name = {item.project: item for item in projects}
+    if not by_name:
+        return
+
+    shared_strings = load_shared_strings(source_path)
+    sheet_path = get_sheet_path(source_path, PLAN_SHEET_NAME)
+    handles: Dict[str, object] = {}
+    try:
+        for project, item in by_name.items():
+            digest = hashlib.sha1((project + ":planning").encode("utf-8")).hexdigest()[:12]
+            item.planning_rows = temp_dir / f"{digest}.jsonl"
+            handles[project] = open(item.planning_rows, "w", encoding="utf-8")
+
+        with zipfile.ZipFile(source_path) as zf:
+            for row_xml in iter_sheet_rows_from_zip(zf, sheet_path):
+                rn = ROWNUM_RE.search(row_xml[:200])
+                if not rn or int(rn.group(1)) == 1:
+                    continue
+                values = parse_needed_cells(row_xml, shared_strings, {1, 2, 3})
+                project = str(values.get(1) or "").strip()
+                item = by_name.get(project)
+                if item is None:
+                    continue
+                row = [values.get(col) for col in range(1, 4)]
+                handles[project].write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+                item.planning_count += 1
+    finally:
+        for handle in handles.values():
+            handle.close()
+
+
+def populate_note_temp_files(
+    source_path: Path,
+    projects: List[ProjectData],
+    temp_dir: Path,
+) -> None:
+    note_to_projects: Dict[str, List[ProjectData]] = {}
+    handles: Dict[str, object] = {}
+    for item in projects:
+        digest = hashlib.sha1((item.project + ":notes").encode("utf-8")).hexdigest()[:12]
+        item.note_rows = temp_dir / f"{digest}.jsonl"
+        handles[item.project] = open(item.note_rows, "w", encoding="utf-8")
+        for note_id in item.note_ids:
+            note_to_projects.setdefault(note_id, []).append(item)
+
+    try:
+        if not note_to_projects:
+            return
+        shared_strings = load_shared_strings(source_path)
+        sheet_path = get_sheet_path(source_path, NOTE_SHEET_NAME)
+        processed_note_ids: Set[str] = set()
+        with zipfile.ZipFile(source_path) as zf:
+            for row_xml in iter_sheet_rows_from_zip(zf, sheet_path):
+                rn = ROWNUM_RE.search(row_xml[:200])
+                if not rn or int(rn.group(1)) == 1:
+                    continue
+                values = parse_needed_cells(row_xml, shared_strings, {1, 2, 3})
+                note_id = str(values.get(1) or "").strip()
+                if note_id in processed_note_ids:
+                    continue
+                matched_projects = note_to_projects.get(note_id)
+                if not matched_projects:
+                    continue
+                processed_note_ids.add(note_id)
+                row = [values.get(col) for col in range(1, 4)]
+                encoded = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+                for item in matched_projects:
+                    handles[item.project].write(encoded)
+                    item.note_count += 1
+    finally:
+        for handle in handles.values():
+            handle.close()
+
+
+def cell_ref_parts(ref: str) -> Tuple[int, int]:
+    match = re.fullmatch(r"([A-Z]+)(\d+)", ref)
+    if not match:
+        raise ValueError(f"无效单元格坐标：{ref}")
+    return col_to_num(match.group(1)), int(match.group(2))
+
+
+def read_project_progress_rows(
+    source_path: Path,
+    project_names: Set[str],
+) -> Dict[str, ProgressRow]:
+    shared_strings = load_shared_strings(source_path)
+    sheet_path = get_sheet_path(source_path, PROGRESS_SHEET_NAME)
+    with zipfile.ZipFile(source_path) as zf:
+        root = ET.fromstring(zf.read(sheet_path))
+
+    shared_formulas: Dict[str, Tuple[str, str]] = {}
+    for cell in root.iter(f"{{{NS_MAIN}}}c"):
+        formula = cell.find(f"{{{NS_MAIN}}}f")
+        if formula is None or not formula.text or formula.attrib.get("t") != "shared":
+            continue
+        shared_index = formula.attrib.get("si")
+        if shared_index:
+            shared_formulas[shared_index] = (cell.attrib.get("r", ""), formula.text)
+
+    result: Dict[str, ProgressRow] = {}
+    for row in root.findall(f".//{{{NS_MAIN}}}row"):
+        row_num = int(row.attrib.get("r", "0") or 0)
+        cells = row.findall(f"{{{NS_MAIN}}}c")
+        project = ""
+        for cell in cells:
+            col_num, _ = cell_ref_parts(cell.attrib.get("r", ""))
+            if col_num == 3:
+                project = str(decode_et_cell(cell, shared_strings) or "").strip()
+                break
+        if project not in project_names:
+            continue
+
+        progress_cells: List[ProgressCell] = []
+        for cell in cells:
+            ref = cell.attrib.get("r", "")
+            col_num, _ = cell_ref_parts(ref)
+            if not 1 <= col_num <= 29:
+                continue
+            formula = cell.find(f"{{{NS_MAIN}}}f")
+            formula_text: Optional[str] = None
+            if formula is not None:
+                formula_text = formula.text
+                if not formula_text and formula.attrib.get("t") == "shared":
+                    shared_index = formula.attrib.get("si", "")
+                    master = shared_formulas.get(shared_index)
+                    if master:
+                        master_ref, master_formula = master
+                        master_col, master_row = cell_ref_parts(master_ref)
+                        formula_text = translate_shared_formula(
+                            master_formula,
+                            col_num - master_col,
+                            row_num - master_row,
+                        )
+            progress_cells.append(
+                ProgressCell(
+                    source_col=col_num,
+                    value=decode_et_cell(cell, shared_strings),
+                    cell_type=cell.attrib.get("t"),
+                    formula=formula_text,
+                )
+            )
+        result[project] = ProgressRow(row_num=row_num, cells=progress_cells)
+    return result
 
 
 def split_sheet_template(template_sheet_xml: bytes) -> Tuple[bytes, bytes, Dict[int, str], bytes]:
@@ -647,6 +1148,207 @@ def build_sheet_xml(template_sheet_xml: bytes, rows_jsonl: Path, row_count: int)
     return b"".join(parts)
 
 
+def split_sheet_data(sheet_xml: bytes) -> Tuple[bytes, bytes, bytes]:
+    start = sheet_xml.find(b"<sheetData>")
+    end = sheet_xml.find(b"</sheetData>")
+    if start == -1 or end == -1:
+        raise ValueError("模板 sheet XML 中未找到 <sheetData>")
+    before = sheet_xml[:start] + b"<sheetData>"
+    inner = sheet_xml[start + len(b"<sheetData>"):end]
+    after = sheet_xml[end:]
+    return before, inner, after
+
+
+def find_row_xml(sheet_data: bytes, row_num: int) -> Optional[bytes]:
+    match = re.search(
+        rb'<row\b[^>]*\br="' + str(row_num).encode("ascii") + rb'"[^>]*>.*?</row>',
+        sheet_data,
+        re.S,
+    )
+    return match.group(0) if match else None
+
+
+def style_map_from_row(row_xml: Optional[bytes]) -> Dict[int, str]:
+    styles: Dict[int, str] = {}
+    if not row_xml:
+        return styles
+    for token in CELL_TOKEN_RE.finditer(row_xml):
+        cell = token.group(0)
+        col = cell_token_col(cell)
+        style = S_ATTR_RE.search(cell[:cell.find(b">") + 1])
+        if col and style:
+            styles[col] = style.group(1).decode("ascii")
+    return styles
+
+
+def patch_sheet_range_metadata(
+    content: bytes,
+    start_col: int,
+    end_col: int,
+    header_row: int,
+    last_row: int,
+) -> bytes:
+    start = num_to_col(start_col)
+    end = num_to_col(end_col)
+    ref = f"{start}{header_row}:{end}{last_row}".encode("ascii")
+    if b"<dimension" in content:
+        content = re.sub(rb'<dimension ref="[^"]+"/>', b'<dimension ref="' + ref + b'"/>', content, count=1)
+    content = re.sub(
+        rb'(<autoFilter\b[^>]*\bref=")[^"]+(")',
+        rb'\g<1>' + ref + rb'\2',
+        content,
+        count=1,
+    )
+    return content
+
+
+def build_filtered_data_sheet_xml(
+    template_sheet_xml: bytes,
+    rows_jsonl: Path,
+    row_count: int,
+    header_row_num: int,
+    start_col: int,
+    column_count: int,
+) -> bytes:
+    before, inner, after = split_sheet_data(template_sheet_xml)
+    end_col = start_col + column_count - 1
+    header_row = find_row_xml(inner, header_row_num)
+    if not header_row:
+        raise ValueError(f"模板 sheet 缺少表头行 r={header_row_num}")
+    header_row = filter_row_cells(header_row, start_col, end_col)
+    style_by_col = style_map_from_row(find_row_xml(inner, header_row_num + 1))
+
+    parts: List[bytes] = [before, header_row]
+    with open(rows_jsonl, "r", encoding="utf-8") as f:
+        for row_num, line in enumerate(f, start=header_row_num + 1):
+            values = json.loads(line)
+            cells = [
+                cell_xml(row_num, start_col + offset, value, style_by_col)
+                for offset, value in enumerate(values[:column_count])
+            ]
+            row_xml = (
+                f'<row r="{row_num}" spans="{start_col}:{end_col}">'
+                + "".join(cells)
+                + "</row>"
+            )
+            parts.append(row_xml.encode("utf-8"))
+    parts.append(after)
+    last_row = header_row_num + max(row_count, 1)
+    return patch_sheet_range_metadata(
+        b"".join(parts),
+        start_col,
+        end_col,
+        header_row_num,
+        last_row,
+    )
+
+
+def formula_cell_xml(
+    row_num: int,
+    col_num: int,
+    cell: ProgressCell,
+    style_by_col: Dict[int, str],
+    formula: str,
+) -> str:
+    ref = f"{num_to_col(col_num)}{row_num}"
+    style = f' s="{style_by_col[col_num]}"' if col_num in style_by_col else ""
+    cell_type = f' t="{cell.cell_type}"' if cell.cell_type in {"str", "e", "b"} else ""
+    parts = [f'<c r="{ref}"{style}{cell_type}><f>{escape(formula)}</f>']
+    if cell.value is not None:
+        value = "1" if cell.cell_type == "b" and cell.value is True else "0" if cell.cell_type == "b" else str(cell.value)
+        parts.append(f"<v>{escape(value)}</v>")
+    parts.append("</c>")
+    return "".join(parts)
+
+
+def build_progress_sheet_xml(
+    template_sheet_xml: bytes,
+    template_shared_strings: List[str],
+    progress: Optional[ProgressRow],
+    project_name: str,
+    planning_start_col: int,
+) -> bytes:
+    before, inner, after = split_sheet_data(template_sheet_xml)
+    header_row_num, progress_start_col = find_header_layout(
+        template_sheet_xml,
+        template_shared_strings,
+        "项目名称",
+        leading_columns=2,
+        column_count=29,
+    )
+    if header_row_num < 2:
+        raise ValueError("模板【项目进度】缺少两层表头")
+    end_col = progress_start_col + 28
+    header_rows = []
+    for row_num in range(1, header_row_num + 1):
+        row_xml = find_row_xml(inner, row_num)
+        if row_xml:
+            header_rows.append(filter_row_cells(row_xml, progress_start_col, end_col))
+
+    style_source: Optional[bytes] = None
+    for row_match in re.finditer(rb'<row\b.*?</row>', inner, re.S):
+        row_xml = row_match.group(0)
+        values = parse_needed_cells(row_xml, template_shared_strings, {progress_start_col + 2})
+        if str(values.get(progress_start_col + 2) or "").strip() == project_name:
+            style_source = row_xml
+            break
+    if style_source is None:
+        style_source = find_row_xml(inner, header_row_num + 1)
+    style_by_col = style_map_from_row(style_source)
+
+    parts: List[bytes] = [before, *header_rows]
+    last_row = header_row_num
+    if progress is not None:
+        target_row = header_row_num + 1
+        progress_offset = progress_start_col - 1
+        planning_offset = planning_start_col - 1
+        progress_row_offset = target_row - progress.row_num
+        cells = []
+        for cell in progress.cells:
+            target_col = cell.source_col + progress_offset
+            if cell.formula:
+                formula = translate_progress_formula(
+                    cell.formula,
+                    progress_offset,
+                    planning_offset,
+                    progress_row_offset,
+                )
+                cells.append(
+                    formula_cell_xml(
+                        target_row,
+                        target_col,
+                        cell,
+                        style_by_col,
+                        formula,
+                    )
+                )
+            else:
+                cells.append(
+                    cell_xml(
+                        target_row,
+                        target_col,
+                        cell.value,
+                        style_by_col,
+                    )
+                )
+        parts.append(
+            (
+                f'<row r="{target_row}" spans="{progress_start_col}:{end_col}">'
+                + "".join(cells)
+                + "</row>"
+            ).encode("utf-8")
+        )
+        last_row = target_row
+    parts.append(after)
+    return patch_sheet_range_metadata(
+        b"".join(parts),
+        progress_start_col,
+        end_col,
+        1,
+        last_row,
+    )
+
+
 def patch_calc_and_refresh(name: str, content: bytes) -> bytes:
     if name == "xl/workbook.xml":
         if b"<calcPr" in content:
@@ -654,25 +1356,292 @@ def patch_calc_and_refresh(name: str, content: bytes) -> bytes:
                 tag = m.group(0)
                 tag = re.sub(rb'\s(calcMode|fullCalcOnLoad|forceFullCalc)="[^"]*"', b"", tag)
                 if tag.endswith(b"/>"):
-                    return tag[:-2] + b' calcMode="auto" fullCalcOnLoad="1" forceFullCalc="1"/>'
-                return tag[:-1] + b' calcMode="auto" fullCalcOnLoad="1" forceFullCalc="1">'
+                    return tag[:-2] + b' calcMode="auto"/>'
+                return tag[:-1] + b' calcMode="auto">'
             content = re.sub(rb'<calcPr\b[^>]*/?>', repl, content, count=1)
         else:
-            content = content.replace(b"</workbook>", b'<calcPr calcMode="auto" fullCalcOnLoad="1" forceFullCalc="1"/></workbook>')
+            content = content.replace(
+                b"</workbook>",
+                b'<calcPr calcMode="auto"/></workbook>',
+            )
     elif name.startswith("xl/pivotCache/pivotCacheDefinition") and name.endswith(".xml"):
         def repl(m):
             tag = m.group(0)
             for attr in [b"refreshOnLoad", b"enableRefresh"]:
                 tag = re.sub(rb'\s' + attr + rb'="[^"]*"', b"", tag)
-            return tag[:-1] + b' refreshOnLoad="1" enableRefresh="1">'
+            return tag[:-1] + b' refreshOnLoad="0" enableRefresh="1">'
         content = re.sub(rb'<pivotCacheDefinition\b[^>]*>', repl, content, count=1)
     return content
 
 
-def patch_pivot_cache_project(data: bytes, project_name: str) -> bytes:
+def patch_package_links(name: str, content: bytes) -> bytes:
+    if name == "xl/workbook.xml":
+        content = re.sub(
+            rb'<externalReferences\b[^>]*>.*?</externalReferences>',
+            b"",
+            content,
+            flags=re.S,
+        )
+    elif name == "xl/_rels/workbook.xml.rels":
+        content = re.sub(
+            rb'<Relationship\b[^>]*Type="[^"]*/externalLink"[^>]*/>',
+            b"",
+            content,
+        )
+        content = re.sub(
+            rb'<Relationship\b[^>]*Type="[^"]*/calcChain"[^>]*/>',
+            b"",
+            content,
+        )
+    elif name == "[Content_Types].xml":
+        content = re.sub(
+            rb'<Override\b[^>]*PartName="/xl/externalLinks/[^"]+"[^>]*/>',
+            b"",
+            content,
+        )
+        content = re.sub(
+            rb'<Override\b[^>]*PartName="/xl/calcChain.xml"[^>]*/>',
+            b"",
+            content,
+        )
+    return content
+
+
+def parse_cell_range(ref: str) -> Tuple[int, int, int, int]:
+    match = re.fullmatch(
+        r"([A-Z]+)(\d+):([A-Z]+)(\d+)",
+        ref,
+    )
+    if not match:
+        raise ValueError(f"无效区域引用：{ref}")
+    return (
+        col_to_num(match.group(1)),
+        int(match.group(2)),
+        col_to_num(match.group(3)),
+        int(match.group(4)),
+    )
+
+
+def collect_pivot_data_ranges(
+    zf: zipfile.ZipFile,
+    sheet_paths: Dict[str, str],
+) -> Dict[str, List[Tuple[int, int, int, int]]]:
+    ranges: Dict[str, List[Tuple[int, int, int, int]]] = {}
+    names = set(zf.namelist())
+    for sheet_path in sheet_paths.values():
+        rels_path = posixpath.join(
+            posixpath.dirname(sheet_path),
+            "_rels",
+            posixpath.basename(sheet_path) + ".rels",
+        )
+        if rels_path not in names:
+            continue
+        rels_root = ET.fromstring(zf.read(rels_path))
+        for relationship in rels_root:
+            if not relationship.attrib.get("Type", "").endswith("/pivotTable"):
+                continue
+            target = relationship.attrib.get("Target")
+            if not target:
+                continue
+            if target.startswith("/"):
+                pivot_path = target.lstrip("/")
+            else:
+                pivot_path = posixpath.normpath(
+                    posixpath.join(posixpath.dirname(sheet_path), target)
+                )
+            if pivot_path not in names:
+                continue
+            pivot_root = ET.fromstring(zf.read(pivot_path))
+            location = pivot_root.find(f"{{{NS_MAIN}}}location")
+            if location is None or not location.attrib.get("ref"):
+                continue
+            start_col, start_row, end_col, end_row = parse_cell_range(
+                location.attrib["ref"]
+            )
+            first_data_row = int(location.attrib.get("firstDataRow", "1"))
+            data_start_row = start_row + first_data_row
+            if data_start_row <= end_row:
+                ranges.setdefault(sheet_path, []).append(
+                    (start_col, data_start_row, end_col, end_row)
+                )
+    return ranges
+
+
+def clear_pivot_result_cells(
+    sheet_xml: bytes,
+    ranges: Sequence[Tuple[int, int, int, int]],
+) -> bytes:
+    if not ranges:
+        return sheet_xml
+
+    def replace_row(row_match: re.Match) -> bytes:
+        row_xml = row_match.group(0)
+        row_number_match = ROWNUM_RE.search(row_xml[:200])
+        if not row_number_match:
+            return row_xml
+        row_number = int(row_number_match.group(1))
+        active = [
+            item
+            for item in ranges
+            if item[1] <= row_number <= item[3]
+        ]
+        if not active:
+            return row_xml
+
+        def replace_cell(cell_match: re.Match) -> bytes:
+            cell = cell_match.group(0)
+            column = cell_token_col(cell)
+            if any(start_col <= column <= end_col for start_col, _, end_col, _ in active):
+                return b""
+            return cell
+
+        return CELL_TOKEN_RE.sub(replace_cell, row_xml)
+
+    return re.sub(rb'<row\b.*?</row>', replace_row, sheet_xml, flags=re.S)
+
+
+def clear_formula_cached_values(sheet_xml: bytes) -> bytes:
+    def replace_cell(match: re.Match) -> bytes:
+        cell = match.group(0)
+        if b"<f" not in cell:
+            return cell
+        return re.sub(rb'<v>.*?</v>', b"", cell, flags=re.S)
+
+    return CELL_TOKEN_RE.sub(replace_cell, sheet_xml)
+
+
+SHARED_CELL_RE = re.compile(
+    rb'(<c\b[^>]*\bt="s"[^>]*>.*?<v>)(\d+)(</v>.*?</c>)',
+    re.S,
+)
+
+
+def compact_shared_strings(parts: Dict[str, bytes]) -> None:
+    shared_xml = parts.get("xl/sharedStrings.xml")
+    if shared_xml is None:
+        return
+
+    used: Set[int] = set()
+    reference_count = 0
+    worksheet_names = [
+        name
+        for name in parts
+        if name.startswith("xl/worksheets/") and name.endswith(".xml")
+    ]
+    for name in worksheet_names:
+        for match in SHARED_CELL_RE.finditer(parts[name]):
+            used.add(int(match.group(2)))
+            reference_count += 1
+
+    si_items = re.findall(rb'<si\b[^>]*>.*?</si>', shared_xml, re.S)
+    if not used:
+        selected: List[bytes] = []
+        index_map: Dict[int, int] = {}
+    else:
+        invalid = sorted(index for index in used if index >= len(si_items))
+        if invalid:
+            raise ValueError(f"sharedStrings 引用越界：{invalid[:5]}")
+        selected = [si_items[index] for index in sorted(used)]
+        index_map = {old: new for new, old in enumerate(sorted(used))}
+
+    for name in worksheet_names:
+        def replace(match: re.Match) -> bytes:
+            old_index = int(match.group(2))
+            return (
+                match.group(1)
+                + str(index_map[old_index]).encode("ascii")
+                + match.group(3)
+            )
+
+        parts[name] = SHARED_CELL_RE.sub(replace, parts[name])
+
+    open_tag = re.search(rb'<sst\b[^>]*>', shared_xml)
+    if not open_tag:
+        raise ValueError("sharedStrings.xml 缺少 <sst>")
+    tag = open_tag.group(0)
+    tag = re.sub(rb'\s(count|uniqueCount)="[^"]*"', b"", tag)
+    tag = tag[:-1] + (
+        f' count="{reference_count}" uniqueCount="{len(selected)}">'
+    ).encode("ascii")
+    parts["xl/sharedStrings.xml"] = (
+        shared_xml[:open_tag.start()]
+        + tag
+        + b"".join(selected)
+        + b"</sst>"
+    )
+
+
+def patch_defined_name_ranges(
+    content: bytes,
+    summary_count: int,
+    planning_start_col: int,
+    planning_count: int,
+    note_start_col: int,
+    note_count: int,
+    progress_start_col: int,
+    progress_last_row: int,
+) -> bytes:
+    if b"<definedNames" not in content:
+        return content
+
+    replacements = {
+        SHEET_NAME: (
+            "A",
+            "AC",
+            summary_count + 1,
+        ),
+        PLAN_SHEET_NAME: (
+            num_to_col(planning_start_col),
+            num_to_col(planning_start_col + 2),
+            planning_count + 1,
+        ),
+        NOTE_SHEET_NAME: (
+            num_to_col(note_start_col),
+            num_to_col(note_start_col + 2),
+            note_count + 1,
+        ),
+        PROGRESS_SHEET_NAME: (
+            num_to_col(progress_start_col),
+            num_to_col(progress_start_col + 28),
+            max(progress_last_row, 2),
+        ),
+    }
+    text = content.decode("utf-8")
+    for sheet_name, (start_col, end_col, last_row) in replacements.items():
+        pattern = (
+            re.escape(sheet_name)
+            + r"!\$[A-Z]+\$\d+:\$[A-Z]+\$\d+"
+        )
+        replacement = (
+            f"{sheet_name}!${start_col}$1:${end_col}${last_row}"
+        )
+        text = re.sub(pattern, replacement, text)
+    return text.encode("utf-8")
+
+
+def patch_pivot_cache_project(
+    data: bytes,
+    project_name: str,
+    summary_count: int,
+) -> bytes:
     """替换 pivotCacheDefinition 中归属项目的缓存：只保留当前项目，删除其他所有项目。
     使用正则而非 ET，避免破坏原始 XML 声明格式导致 Excel 无法打开。"""
     text = data.decode("utf-8")
+    text = re.sub(
+        r'(<pivotCacheDefinition\b[^>]*\brecordCount=")\d+(")',
+        r'\g<1>0\2',
+        text,
+        count=1,
+    )
+    summary_last_row = summary_count + 1
+    text = re.sub(
+        r'(<worksheetSource\b(?=[^>]*\bsheet="'
+        + re.escape(SHEET_NAME)
+        + r'")[^>]*\bref=")[^"]+(")',
+        rf'\g<1>A1:AC{summary_last_row}\2',
+        text,
+        count=1,
+    )
 
     # 找到第 4 个 <cacheField>...</cacheField> 块（归属项目）
     field_count = 0
@@ -815,29 +1784,152 @@ def patch_pivot_table_filter(data: bytes, project_name: str) -> bytes:
 
 def patch_pivot_cache_records(data: bytes) -> bytes:
     """清空 pivotCacheRecords，强制 Excel 打开时从数据源重建缓存。"""
+    data = re.sub(
+        rb'(<pivotCacheRecords\b[^>]*\bcount=")\d+(")',
+        rb'\g<1>0\2',
+        data,
+        count=1,
+    )
     return re.sub(
         rb'(<pivotCacheRecords\b[^>]*>).*?(</pivotCacheRecords>)',
         rb'\1\2', data, count=1, flags=re.S)
 
 
-def write_project_workbook(template_path: Path, template_sheet_path: str, output_path: Path, rows_jsonl: Path, row_count: int, project_name: str = "") -> None:
-    with zipfile.ZipFile(template_path, "r") as zin, zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zout:
-        template_sheet_xml = read_xml_text_from_zip(zin, template_sheet_path)
-        new_sheet_xml = build_sheet_xml(template_sheet_xml, rows_jsonl, row_count)
+def write_project_workbook(
+    template_path: Path,
+    output_path: Path,
+    project_data: ProjectData,
+    progress: Optional[ProgressRow],
+) -> None:
+    template_sheet_paths = get_sheet_paths(template_path)
+    required_sheets = {
+        SHEET_NAME,
+        PLAN_SHEET_NAME,
+        PROGRESS_SHEET_NAME,
+        NOTE_SHEET_NAME,
+    }
+    missing = sorted(required_sheets - set(template_sheet_paths))
+    if missing:
+        raise ValueError(f"模板缺少数据隔离所需 sheet：{'、'.join(missing)}")
+    if project_data.planning_rows is None or project_data.note_rows is None:
+        raise ValueError(f"项目【{project_data.project}】辅助数据尚未准备完成")
+
+    template_shared_strings = load_shared_strings(template_path)
+    with zipfile.ZipFile(template_path, "r") as zin:
+        summary_path = template_sheet_paths[SHEET_NAME]
+        planning_path = template_sheet_paths[PLAN_SHEET_NAME]
+        progress_path = template_sheet_paths[PROGRESS_SHEET_NAME]
+        note_path = template_sheet_paths[NOTE_SHEET_NAME]
+
+        planning_template = zin.read(planning_path)
+        planning_header_row, planning_start_col = find_header_layout(
+            planning_template,
+            template_shared_strings,
+            "项目",
+            leading_columns=0,
+            column_count=3,
+        )
+        note_template = zin.read(note_path)
+        note_header_row, note_start_col = find_header_layout(
+            note_template,
+            template_shared_strings,
+            "ID",
+            leading_columns=0,
+            column_count=3,
+        )
+        progress_template = zin.read(progress_path)
+        progress_header_row, progress_start_col = find_header_layout(
+            progress_template,
+            template_shared_strings,
+            "项目名称",
+            leading_columns=2,
+            column_count=29,
+        )
+        pivot_data_ranges = collect_pivot_data_ranges(
+            zin,
+            template_sheet_paths,
+        )
+        replacements = {
+            summary_path: build_sheet_xml(
+                zin.read(summary_path),
+                project_data.summary_rows,
+                project_data.summary_count,
+            ),
+            planning_path: build_filtered_data_sheet_xml(
+                planning_template,
+                project_data.planning_rows,
+                project_data.planning_count,
+                planning_header_row,
+                planning_start_col,
+                3,
+            ),
+            note_path: build_filtered_data_sheet_xml(
+                note_template,
+                project_data.note_rows,
+                project_data.note_count,
+                note_header_row,
+                note_start_col,
+                3,
+            ),
+            progress_path: build_progress_sheet_xml(
+                progress_template,
+                template_shared_strings,
+                progress,
+                project_data.project,
+                planning_start_col,
+            ),
+        }
+
+        prepared: Dict[str, bytes] = {}
+        output_items: List[zipfile.ZipInfo] = []
         for item in zin.infolist():
-            data = zin.read(item.filename)
-            if item.filename == template_sheet_path:
-                data = new_sheet_xml
-            else:
-                data = patch_calc_and_refresh(item.filename, data)
-                if project_name:
-                    if item.filename.startswith("xl/pivotCache/pivotCacheDefinition") and item.filename.endswith(".xml"):
-                        data = patch_pivot_cache_project(data, project_name)
-                    elif item.filename.startswith("xl/pivotCache/pivotCacheRecords") and item.filename.endswith(".xml"):
-                        data = patch_pivot_cache_records(data)
-                    elif item.filename.startswith("xl/pivotTables/pivotTable") and item.filename.endswith(".xml"):
-                        data = patch_pivot_table_filter(data, project_name)
-            zout.writestr(item, data)
+            if item.filename.startswith("xl/externalLinks/"):
+                continue
+            if item.filename == "xl/calcChain.xml":
+                continue
+
+            data = replacements[item.filename] if item.filename in replacements else zin.read(item.filename)
+            data = patch_package_links(item.filename, data)
+            data = patch_calc_and_refresh(item.filename, data)
+            if item.filename.startswith("xl/worksheets/") and item.filename.endswith(".xml"):
+                data = clear_pivot_result_cells(
+                    data,
+                    pivot_data_ranges.get(item.filename, []),
+                )
+                data = clear_formula_cached_values(data)
+            if item.filename == "xl/workbook.xml":
+                data = patch_defined_name_ranges(
+                    data,
+                    project_data.summary_count,
+                    planning_start_col,
+                    project_data.planning_count,
+                    note_start_col,
+                    project_data.note_count,
+                    progress_start_col,
+                    progress_header_row + 1 if progress else progress_header_row,
+                )
+            if item.filename.startswith("xl/pivotCache/pivotCacheDefinition") and item.filename.endswith(".xml"):
+                data = patch_pivot_cache_project(
+                    data,
+                    project_data.project,
+                    project_data.summary_count,
+                )
+            elif item.filename.startswith("xl/pivotCache/pivotCacheRecords") and item.filename.endswith(".xml"):
+                data = patch_pivot_cache_records(data)
+            elif item.filename.startswith("xl/pivotTables/pivotTable") and item.filename.endswith(".xml"):
+                data = patch_pivot_table_filter(data, project_data.project)
+            prepared[item.filename] = data
+            output_items.append(item)
+
+        compact_shared_strings(prepared)
+        with zipfile.ZipFile(
+            output_path,
+            "w",
+            compression=zipfile.ZIP_DEFLATED,
+            compresslevel=6,
+        ) as zout:
+            for item in output_items:
+                zout.writestr(item, prepared[item.filename])
 
 
 def update_manifest_after_generation(output_dir: Path, generated: Dict[str, str]) -> None:
@@ -866,6 +1958,71 @@ def update_manifest_after_generation(output_dir: Path, generated: Dict[str, str]
         writer.writerows(rows)
 
 
+def finalize_workbooks_with_excel(
+    workbook_paths: Sequence[Path],
+    skip: bool = False,
+) -> bool:
+    """On Windows, refresh and save generated files through installed Excel."""
+    if skip or not workbook_paths:
+        return False
+    if sys.platform != "win32":
+        print("非 Windows 环境：跳过 Microsoft Excel 自动刷新保存。")
+        return False
+
+    script_path = Path(__file__).with_name("refresh_xlsx_with_excel.ps1")
+    if not script_path.exists():
+        raise FileNotFoundError(f"缺少 Excel 自动刷新脚本：{script_path}")
+
+    list_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8-sig",
+            newline="\n",
+            suffix=".txt",
+            prefix="xhs_excel_refresh_",
+            delete=False,
+        ) as path_list:
+            list_path = Path(path_list.name)
+            for workbook_path in workbook_paths:
+                path_list.write(str(workbook_path.resolve()) + "\n")
+
+        print(
+            f"正在调用本机 Microsoft Excel 刷新并保存 "
+            f"{len(workbook_paths)} 个文件..."
+        )
+        result = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script_path),
+                "-PathListFile",
+                str(list_path),
+            ],
+            check=False,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                "Microsoft Excel 自动刷新保存失败。"
+                "请勿直接发送当前文件，先查看上方 PowerShell/Excel 错误日志。"
+            )
+        print("Microsoft Excel 自动刷新保存完成。")
+        return True
+    except FileNotFoundError as exc:
+        if exc.filename == "powershell.exe":
+            raise RuntimeError(
+                "Windows 未找到 powershell.exe，无法调用 Microsoft Excel 自动刷新。"
+            ) from exc
+        raise
+    finally:
+        if list_path is not None:
+            list_path.unlink(missing_ok=True)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=f"按项目批量拆分小红书广告日报 Excel {VERSION}")
     parser.add_argument("--source", required=True, help="大日报全量 Excel 文件路径")
@@ -876,6 +2033,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--project-sheet", default=None, help="当 --project-file 为 xlsx/xlsm 时，指定项目清单所在 sheet；默认优先读取【有效项目清单】，否则读取第一个 sheet")
     parser.add_argument("--dry-run", action="store_true", help="只扫描并输出项目清单，不生成 Excel")
     parser.add_argument("--fail-on-missing", action="store_true", help="项目清单中存在未匹配项目时，返回非 0 状态码，便于自动化拦截")
+    parser.add_argument(
+        "--skip-excel-finalize",
+        action="store_true",
+        help="Windows 下跳过 Microsoft Excel 自动刷新保存，仅用于故障排查",
+    )
     return parser.parse_args()
 
 
@@ -884,15 +2046,6 @@ def main() -> None:
     source_path = Path(args.source).expanduser().resolve()
     template_path = Path(args.template).expanduser().resolve()
     output_dir = Path(args.output_dir).expanduser().resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    # 清理旧的拆分产物，避免输出目录堆积
-    for f in output_dir.glob("*.xlsx"):
-        f.unlink()
-    for csv_name in ["项目拆分清单.csv", "未匹配项目.csv", "重复项目.csv"]:
-        csv_path = output_dir / csv_name
-        if csv_path.exists():
-            csv_path.unlink()
 
     if not source_path.exists():
         raise FileNotFoundError(source_path)
@@ -907,58 +2060,159 @@ def main() -> None:
     if project_filter is not None and not project_filter.projects:
         raise ValueError("项目清单为空：请检查 --project-file 内容，至少保留一条有效项目名。")
 
-    template_sheet_path = get_sheet_path(template_path, SHEET_NAME)
+    required_source_sheets = {
+        SHEET_NAME,
+        PLAN_SHEET_NAME,
+        PROGRESS_SHEET_NAME,
+        NOTE_SHEET_NAME,
+    }
+    source_sheets = set(get_sheet_paths(source_path))
+    missing_source_sheets = sorted(required_source_sheets - source_sheets)
+    if missing_source_sheets:
+        raise ValueError(
+            "大日报缺少数据隔离所需 sheet："
+            + "、".join(missing_source_sheets)
+        )
+
+    required_template_sheets = required_source_sheets
+    template_sheets = set(get_sheet_paths(template_path))
+    missing_template_sheets = sorted(required_template_sheets - template_sheets)
+    if missing_template_sheets:
+        raise ValueError(
+            "小日报模板缺少数据隔离所需 sheet："
+            + "、".join(missing_template_sheets)
+        )
+
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     if args.dry_run:
-        projects = scan_project_counts(source_path, project_filter, output_dir)
-        missing_count = 0
-        if project_filter:
-            missing_count = len([p for p in project_filter.ordered if p not in {name for name, _ in projects}])
-        print(f"扫描完成：共匹配 {len(projects)} 个项目。")
-        print(f"项目清单：{output_dir / '项目拆分清单.csv'}")
-        if missing_count:
-            print(f"注意：有效项目清单中有 {missing_count} 个项目未在大日报中匹配到，详见：{output_dir / '未匹配项目.csv'}")
-            if args.fail_on_missing:
-                sys.exit(2)
-        if project_filter and project_filter.duplicates:
-            print(f"注意：项目清单中有 {len(project_filter.duplicates)} 条重复项目，详见：{output_dir / '重复项目.csv'}")
+        with resilient_temp_directory(
+            prefix="xhs_split_check_",
+            parent=output_dir.parent,
+        ) as tmp:
+            staging_output = tmp / "reports"
+            staging_output.mkdir()
+            projects = scan_project_counts(
+                source_path,
+                project_filter,
+                staging_output,
+            )
+            missing_count = 0
+            if project_filter:
+                matched_names = {name for name, _ in projects}
+                missing_count = len(
+                    [p for p in project_filter.ordered if p not in matched_names]
+                )
+            publish_split_outputs(
+                staging_output,
+                output_dir,
+                include_workbooks=False,
+            )
+            print(f"扫描完成：共匹配 {len(projects)} 个项目。")
+            print(f"项目清单：{output_dir / '项目拆分清单.csv'}")
+            if missing_count:
+                print(
+                    f"注意：有效项目清单中有 {missing_count} 个项目未在大日报中匹配到，"
+                    f"详见：{output_dir / '未匹配项目.csv'}"
+                )
+                if args.fail_on_missing:
+                    sys.exit(2)
+            if project_filter and project_filter.duplicates:
+                print(
+                    f"注意：项目清单中有 {len(project_filter.duplicates)} 条重复项目，"
+                    f"详见：{output_dir / '重复项目.csv'}"
+                )
         return
 
-    with tempfile.TemporaryDirectory(prefix="xhs_split_") as tmp:
-        tmp_dir = Path(tmp)
-        projects = write_project_temp_files(source_path, project_filter, tmp_dir, output_dir)
+    with resilient_temp_directory(
+        prefix="xhs_split_",
+        parent=output_dir.parent,
+    ) as tmp:
+        tmp_dir = tmp
+        staging_output = tmp_dir / "output"
+        staging_output.mkdir()
+        projects = write_project_temp_files(
+            source_path,
+            project_filter,
+            tmp_dir,
+            staging_output,
+        )
 
         if not projects:
+            publish_split_outputs(
+                staging_output,
+                output_dir,
+                include_workbooks=False,
+            )
             print("没有匹配到需要导出的项目。")
             print(f"请检查项目名是否与 D 列【归属项目】完全一致。清单已输出：{output_dir / '项目拆分清单.csv'}")
-            if args.fail_on_missing:
-                sys.exit(2)
-            return
+            sys.exit(2)
 
-        matched_names = {p for p, _, _ in projects}
+        matched_names = {item.project for item in projects}
         missing_count = len([p for p in project_filter.ordered if p not in matched_names]) if project_filter else 0
         print(f"扫描完成：共匹配 {len(projects)} 个项目，清单：{output_dir / '项目拆分清单.csv'}")
         if missing_count:
             print(f"注意：有效项目清单中有 {missing_count} 个项目未在大日报中匹配到，详见：{output_dir / '未匹配项目.csv'}")
             if args.fail_on_missing:
+                publish_split_outputs(
+                    staging_output,
+                    output_dir,
+                    include_workbooks=False,
+                )
                 print("已开启 --fail-on-missing，因此不继续生成文件。")
                 sys.exit(2)
         if project_filter and project_filter.duplicates:
             print(f"注意：项目清单中有 {len(project_filter.duplicates)} 条重复项目，详见：{output_dir / '重复项目.csv'}")
 
+        populate_planning_temp_files(source_path, projects, tmp_dir)
+        populate_note_temp_files(source_path, projects, tmp_dir)
+        progress_rows = read_project_progress_rows(
+            source_path,
+            {item.project for item in projects},
+        )
+
         used_names: Set[str] = set()
         generated: Dict[str, str] = {}
-        for index, (project, rows_file, count) in enumerate(projects, start=1):
-            output_path = unique_output_path(output_dir, project, used_names)
-            write_project_workbook(template_path, template_sheet_path, output_path, rows_file, count, project)
-            generated[project] = output_path.name
-            print(f"[{index}/{len(projects)}] {project} -> {output_path.name}，{count} 行")
-        update_manifest_after_generation(output_dir, generated)
+        generated_paths: List[Path] = []
+        for index, item in enumerate(projects, start=1):
+            output_path = unique_output_path(
+                staging_output,
+                item.project,
+                used_names,
+            )
+            progress = progress_rows.get(item.project)
+            write_project_workbook(
+                template_path,
+                output_path,
+                item,
+                progress,
+            )
+            generated[item.project] = output_path.name
+            generated_paths.append(output_path)
+            progress_status = "1 行" if progress else "未匹配"
+            print(
+                f"[{index}/{len(projects)}] {item.project} -> {output_path.name}，"
+                f"汇总 {item.summary_count} 行，规划 {item.planning_count} 行，"
+                f"笔记 {item.note_count} 行，项目进度 {progress_status}"
+            )
+        excel_finalized = finalize_workbooks_with_excel(
+            generated_paths,
+            skip=args.skip_excel_finalize,
+        )
+        update_manifest_after_generation(staging_output, generated)
+        publish_split_outputs(
+            staging_output,
+            output_dir,
+            include_workbooks=True,
+        )
 
     print("完成。")
     print(f"输出目录：{output_dir}")
     print(f"项目清单：{output_dir / '项目拆分清单.csv'}")
-    print("打开输出文件后，如 Excel 未自动刷新，请使用 数据 -> 全部刷新，或右键透视表选择【刷新】。")
+    if excel_finalized:
+        print("输出文件已由本机 Microsoft Excel 刷新并保存，可直接发送。")
+    else:
+        print("打开输出文件后，请使用 数据 -> 全部刷新，或右键透视表选择【刷新】。")
 
 
 if __name__ == "__main__":

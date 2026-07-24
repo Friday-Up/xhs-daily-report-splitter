@@ -1,0 +1,58 @@
+name: Windows PowerShell regression
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - codex/windows-excel-validation
+
+jobs:
+  windows-powershell:
+    runs-on: windows-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Python tests
+        shell: powershell
+        run: python -m unittest discover -s tests -v
+
+      - name: Parse refresh script with Windows PowerShell
+        shell: powershell
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "refresh_xlsx_with_excel.ps1"),
+            [ref]$tokens,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | Format-List *
+            exit 1
+          }
+
+      - name: Exercise the 16-workbook Excel COM control flow
+        shell: powershell
+        run: |
+          $fixtureDir = Join-Path $env:RUNNER_TEMP "xhs-excel-fixtures"
+          New-Item -ItemType Directory -Path $fixtureDir | Out-Null
+          1..16 | ForEach-Object {
+            Set-Content -LiteralPath (
+              Join-Path $fixtureDir ("project-{0:D2}.xlsx" -f $_)
+            ) -Value "fixture" -Encoding ASCII
+          }
+          $pathList = Join-Path $env:RUNNER_TEMP "xhs-excel-paths.txt"
+          Get-ChildItem -LiteralPath $fixtureDir -Filter "*.xlsx" |
+            Sort-Object Name |
+            ForEach-Object FullName |
+            Set-Content -LiteralPath $pathList -Encoding UTF8
+          $refreshScript = Resolve-Path "refresh_xlsx_with_excel.ps1"
+          & "tests/fake_excel_com_harness.ps1" `
+            -ScriptPath $refreshScript `
+            -PathListFile $pathList

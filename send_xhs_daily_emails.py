@@ -30,6 +30,7 @@ import os
 import re
 import smtplib
 import sys
+import tempfile
 import time
 import zipfile
 
@@ -100,7 +101,15 @@ def parse_email_list(raw: str) -> List[str]:
     if not raw:
         return []
     parts = re.split(r"[,;\n\r]+", raw)
-    return [p.strip() for p in parts if p.strip() and "@" in p]
+    result: List[str] = []
+    seen = set()
+    for part in parts:
+        email = part.strip()
+        key = email.lower()
+        if email and "@" in email and key not in seen:
+            seen.add(key)
+            result.append(email)
+    return result
 
 
 def is_false_value(raw: str) -> bool:
@@ -253,12 +262,19 @@ def build_header_map(first_row: Dict[int, str]) -> Dict[str, int]:
 def load_mail_configs(path: Path) -> List[MailConfig]:
     """加载邮件配置表，支持 .xlsx 和 .csv。"""
     suffix = path.suffix.lower()
-    if suffix == ".csv":
-        rows = read_csv_rows(path)
-    elif suffix == ".xlsx":
-        rows = read_xlsx_rows(path)
-    else:
-        raise EmailSendError(f"不支持的配置表格式：{suffix}（仅支持 .xlsx / .csv）")
+    try:
+        if suffix == ".csv":
+            rows = read_csv_rows(path)
+        elif suffix == ".xlsx":
+            rows = read_xlsx_rows(path)
+        else:
+            raise EmailSendError(
+                f"不支持的配置表格式：{suffix}（仅支持 .xlsx / .csv）"
+            )
+    except EmailSendError:
+        raise
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile, ET.ParseError) as exc:
+        raise EmailSendError(f"配置表文件无法读取：{exc}") from exc
 
     if not rows:
         raise EmailSendError("配置表为空或未读到数据")
@@ -338,7 +354,11 @@ def load_dotenv(path: Path = Path(".env")) -> None:
                 continue
             key, value = line.split("=", 1)
             key = key.strip()
-            value = value.strip().strip('"').strip("'")
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] == '"':
+                value = value[1:-1].replace('\\"', '"')
+            elif len(value) >= 2 and value[0] == value[-1] == "'":
+                value = value[1:-1]
             if key:
                 os.environ[key] = value
 
@@ -387,7 +407,13 @@ def send_one_email(
             part["Content-Disposition"] = f"attachment; filename*={encoded}"
         msg.attach(part)
 
-    all_recipients = list(recipients) + list(cc)
+    all_recipients: List[str] = []
+    seen_recipients = set()
+    for address in list(recipients) + list(cc):
+        key = address.lower()
+        if key not in seen_recipients:
+            seen_recipients.add(key)
+            all_recipients.append(address)
     with smtplib.SMTP(smtp_host, smtp_port, timeout=30) as server:
         server.ehlo()
         if use_tls:
@@ -418,19 +444,96 @@ def cleanup_old_reports(output_dir: Path, days: int = 7) -> int:
     return removed
 
 
-def load_split_projects(output_dir: Path) -> List[str]:
-    """从拆分结果的 项目拆分清单.csv 读取项目名列表。"""
+def load_generated_outputs(output_dir: Path) -> Dict[str, Path]:
+    """Read only successfully generated workbooks from the split manifest."""
     csv_path = output_dir / "项目拆分清单.csv"
     if not csv_path.exists():
-        return []
-    projects: List[str] = []
+        return {}
+    generated: Dict[str, Path] = {}
     with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
             name = row.get("项目名", "").strip()
-            if name:
-                projects.append(name)
-    return projects
+            status = row.get("状态", "").strip()
+            filename = row.get("输出文件", "").strip()
+            if not name or status != "已生成":
+                continue
+            if not filename:
+                filename = safe_filename(name) + ".xlsx"
+            if Path(filename).name != filename:
+                continue
+            attachment = output_dir / filename
+            if attachment.is_file():
+                generated[name] = attachment
+    return generated
+
+
+def load_split_projects(output_dir: Path) -> List[str]:
+    """Return projects with a successfully generated workbook."""
+    return list(load_generated_outputs(output_dir))
+
+
+def validate_xlsx_attachment(path: Path) -> Optional[str]:
+    if not path.is_file():
+        return "附件不存在"
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            required = {"[Content_Types].xml", "xl/workbook.xml"}
+            missing = sorted(required - set(zf.namelist()))
+            if missing:
+                return "附件不是完整的 Excel 文件"
+            bad_member = zf.testzip()
+            if bad_member:
+                return f"附件压缩内容损坏：{bad_member}"
+    except (OSError, zipfile.BadZipFile) as exc:
+        return f"附件无法读取：{exc}"
+    return None
+
+
+def acquire_send_lock(lock_path: Path):
+    """Acquire a non-blocking process lock for the mail batch."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+b")
+    handle.seek(0, os.SEEK_END)
+    if handle.tell() == 0:
+        handle.write(b"0")
+        handle.flush()
+    handle.seek(0)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(
+                handle.fileno(),
+                fcntl.LOCK_EX | fcntl.LOCK_NB,
+            )
+    except OSError as exc:
+        handle.close()
+        raise EmailSendError(
+            "检测到另一个邮件发送任务正在运行，本次操作已停止。"
+        ) from exc
+    return handle
+
+
+def release_send_lock(handle) -> None:
+    if handle is None or handle.closed:
+        return
+    try:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
 
 
 def sync_mail_config(config_path: Path, output_dir: Path) -> int:
@@ -451,8 +554,10 @@ def sync_mail_config(config_path: Path, output_dir: Path) -> int:
                     "body": cfg.body_template,
                     "enabled": "是" if cfg.enabled else "否",
                 }
-        except EmailSendError:
-            pass
+        except EmailSendError as exc:
+            raise EmailSendError(
+                f"现有邮件配置表读取失败，已停止同步以避免覆盖原配置：{exc}"
+            ) from exc
 
     headers = ["项目名称", "收件人邮箱", "抄送人邮箱", "邮件标题", "邮件正文", "是否发送"]
     rows: List[List[str]] = []
@@ -474,80 +579,100 @@ def sync_mail_config(config_path: Path, output_dir: Path) -> int:
 def write_simple_xlsx(path: Path, headers: List[str], rows: List[List[str]]) -> None:
     """用标准库构造一个最小可用 xlsx 文件。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(
-            "[Content_Types].xml",
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-            '<Default Extension="xml" ContentType="application/xml"/>'
-            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
-            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
-            '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
-            '</Types>',
-        )
-        zf.writestr(
-            "_rels/.rels",
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
-            '</Relationships>',
-        )
-        zf.writestr(
-            "xl/_rels/workbook.xml.rels",
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
-            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>'
-            '</Relationships>',
-        )
+    temp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent,
+            prefix=f".{path.stem}-",
+            suffix=path.suffix,
+            delete=False,
+        ) as temp_file:
+            temp_path = Path(temp_file.name)
 
-        all_strings: List[str] = []
-        string_index: Dict[str, int] = {}
+        with zipfile.ZipFile(temp_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "[Content_Types].xml",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
+                '</Types>',
+            )
+            zf.writestr(
+                "_rels/.rels",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+                '</Relationships>',
+            )
+            zf.writestr(
+                "xl/_rels/workbook.xml.rels",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+                '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>'
+                '</Relationships>',
+            )
 
-        def add_string(s: str) -> int:
-            if s in string_index:
-                return string_index[s]
-            idx = len(all_strings)
-            all_strings.append(s)
-            string_index[s] = idx
-            return idx
+            all_strings: List[str] = []
+            string_index: Dict[str, int] = {}
 
-        def cell_xml(ref: str, value: str) -> str:
-            idx = add_string(value)
-            return f'<c r="{ref}" t="s"><v>{idx}</v></c>'
+            def add_string(s: str) -> int:
+                if s in string_index:
+                    return string_index[s]
+                idx = len(all_strings)
+                all_strings.append(s)
+                string_index[s] = idx
+                return idx
 
-        sheet_parts = [
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
-            f'<worksheet xmlns="{NS_MAIN}">',
-            '<sheetData>',
-        ]
-        all_data = [headers] + rows
-        for r_idx, row in enumerate(all_data, 1):
-            sheet_parts.append(f'<row r="{r_idx}">')
-            for c_idx, value in enumerate(row):
-                ref = f"{num_to_col(c_idx + 1)}{r_idx}"
-                sheet_parts.append(cell_xml(ref, str(value)))
-            sheet_parts.append('</row>')
-        sheet_parts.extend(['</sheetData>', '</worksheet>'])
-        zf.writestr("xl/worksheets/sheet1.xml", "".join(sheet_parts))
+            def cell_xml(ref: str, value: str) -> str:
+                idx = add_string(value)
+                return f'<c r="{ref}" t="s"><v>{idx}</v></c>'
 
-        si_parts = [f'<si><t>{html_escape(s)}</t></si>' for s in all_strings]
-        zf.writestr(
-            "xl/sharedStrings.xml",
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            f'<sst xmlns="{NS_MAIN}" count="{len(all_strings)}" uniqueCount="{len(all_strings)}">'
-            + "".join(si_parts)
-            + '</sst>',
-        )
+            sheet_parts = [
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+                f'<worksheet xmlns="{NS_MAIN}">',
+                '<sheetData>',
+            ]
+            all_data = [headers] + rows
+            for r_idx, row in enumerate(all_data, 1):
+                sheet_parts.append(f'<row r="{r_idx}">')
+                for c_idx, value in enumerate(row):
+                    ref = f"{num_to_col(c_idx + 1)}{r_idx}"
+                    sheet_parts.append(cell_xml(ref, str(value)))
+                sheet_parts.append("</row>")
+            sheet_parts.extend(["</sheetData>", "</worksheet>"])
+            zf.writestr(
+                "xl/worksheets/sheet1.xml",
+                "".join(sheet_parts),
+            )
 
-        zf.writestr(
-            "xl/workbook.xml",
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            f'<workbook xmlns="{NS_MAIN}" xmlns:r="{NS_REL}">'
-            '<sheets><sheet name="邮件配置" sheetId="1" r:id="rId1"/></sheets>'
-            '</workbook>',
-        )
+            si_parts = [
+                f'<si><t>{html_escape(s)}</t></si>'
+                for s in all_strings
+            ]
+            zf.writestr(
+                "xl/sharedStrings.xml",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                f'<sst xmlns="{NS_MAIN}" count="{len(all_strings)}" uniqueCount="{len(all_strings)}">'
+                + "".join(si_parts)
+                + "</sst>",
+            )
+            zf.writestr(
+                "xl/workbook.xml",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                f'<workbook xmlns="{NS_MAIN}" xmlns:r="{NS_REL}">'
+                '<sheets><sheet name="邮件配置" sheetId="1" r:id="rId1"/></sheets>'
+                '</workbook>',
+            )
+        temp_path.replace(path)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def create_sample_config_xlsx(path: Path) -> None:
@@ -645,6 +770,44 @@ def main() -> int:
         return 1
 
     today_str = args.date if args.date else datetime.now().strftime(DATE_FORMAT)
+    generated_outputs = load_generated_outputs(output_dir)
+    enabled_counts: Dict[str, int] = {}
+    attachments: Dict[str, Path] = {}
+    preflight_errors: List[str] = []
+    for cfg in configs:
+        if not cfg.enabled or not cfg.recipients:
+            continue
+        enabled_counts[cfg.project] = enabled_counts.get(cfg.project, 0) + 1
+        attachment_path = generated_outputs.get(cfg.project)
+        if attachment_path is None:
+            preflight_errors.append(
+                f"{cfg.project}：本次拆分清单中没有已生成附件"
+            )
+            continue
+        attachment_error = validate_xlsx_attachment(attachment_path)
+        if attachment_error:
+            preflight_errors.append(
+                f"{cfg.project}：{attachment_error}"
+            )
+            continue
+        attachments[cfg.project] = attachment_path
+
+    duplicate_projects = sorted(
+        project
+        for project, count in enabled_counts.items()
+        if count > 1
+    )
+    for project in duplicate_projects:
+        preflight_errors.append(
+            f"{project}：邮件配置表存在多条启用记录"
+        )
+
+    if preflight_errors:
+        print("[错误] 发送前检查未通过，尚未发送任何邮件：")
+        for error in preflight_errors:
+            print(f"  - {error}")
+        print("请重新拆分或修正邮件配置表后再发送。")
+        return 1
 
     print("=" * 54)
     print("  小红书广告日报批量发送邮件")
@@ -664,74 +827,81 @@ def main() -> int:
     success_count = 0
     skip_count = 0
     fail_count = 0
-
-    for cfg in configs:
-        print(f"• {cfg.project}")
-        if not cfg.enabled:
-            print(f"  -> 跳过（是否发送 = 否）")
-            report_rows.append((cfg.project, "", "", "", "跳过", "配置表中设置为不发送"))
-            skip_count += 1
-            continue
-
-        if not cfg.recipients:
-            print(f"  -> 跳过（收件人为空）")
-            report_rows.append((cfg.project, "", "", "", "跳过", "收件人为空"))
-            skip_count += 1
-            continue
-
-        attachment_path = find_attachment(cfg.project, "", output_dir)
-        if not attachment_path:
-            print(f"  -> 失败（未找到附件）")
-            report_rows.append((cfg.project, ";".join(cfg.recipients), ";".join(cfg.cc), "", "失败", "未找到附件"))
-            fail_count += 1
-            continue
-
-        subject = render_template(cfg.subject_template or DEFAULT_SUBJECT_TEMPLATE, cfg.project, today_str)
-        body = render_template(cfg.body_template or DEFAULT_BODY_TEMPLATE, cfg.project, today_str)
-
-        print(f"  收件人：{'; '.join(cfg.recipients)}")
-        if cfg.cc:
-            print(f"  抄送：{'; '.join(cfg.cc)}")
-        print(f"  标题：{subject}")
-        print(f"  附件：{attachment_path.name}")
-
-        if args.dry_run:
-            print(f"  -> [dry-run] 模拟成功")
-            report_rows.append((cfg.project, ";".join(cfg.recipients), ";".join(cfg.cc), attachment_path.name, "dry-run 成功", ""))
-            success_count += 1
-            continue
-
+    send_lock = None
+    if not args.dry_run:
         try:
-            send_one_email(
-                smtp_host=host,
-                smtp_port=port,
-                user=user,
-                password=password,
-                sender=sender,
-                recipients=cfg.recipients,
-                cc=cfg.cc,
-                subject=subject,
-                body=body,
-                attachment_path=attachment_path,
-                use_tls=not args.no_tls,
+            send_lock = acquire_send_lock(
+                output_dir / ".email-send.lock"
             )
-            print(f"  -> 发送成功")
-            report_rows.append((cfg.project, ";".join(cfg.recipients), ";".join(cfg.cc), attachment_path.name, "成功", ""))
-            success_count += 1
-        except Exception as e:
-            print(f"  -> 发送失败：{e}")
-            report_rows.append((cfg.project, ";".join(cfg.recipients), ";".join(cfg.cc), attachment_path.name, "失败", str(e)))
-            fail_count += 1
+        except EmailSendError as exc:
+            print(f"[错误] {exc}")
+            return 1
 
-        if args.delay and args.delay > 0:
-            time.sleep(args.delay)
+    try:
+        for cfg in configs:
+            print(f"• {cfg.project}")
+            if not cfg.enabled:
+                print(f"  -> 跳过（是否发送 = 否）")
+                report_rows.append((cfg.project, "", "", "", "跳过", "配置表中设置为不发送"))
+                skip_count += 1
+                continue
+
+            if not cfg.recipients:
+                print(f"  -> 跳过（收件人为空）")
+                report_rows.append((cfg.project, "", "", "", "跳过", "收件人为空"))
+                skip_count += 1
+                continue
+
+            attachment_path = attachments[cfg.project]
+
+            subject = render_template(cfg.subject_template or DEFAULT_SUBJECT_TEMPLATE, cfg.project, today_str)
+            body = render_template(cfg.body_template or DEFAULT_BODY_TEMPLATE, cfg.project, today_str)
+
+            print(f"  收件人：{'; '.join(cfg.recipients)}")
+            if cfg.cc:
+                print(f"  抄送：{'; '.join(cfg.cc)}")
+            print(f"  标题：{subject}")
+            print(f"  附件：{attachment_path.name}")
+
+            if args.dry_run:
+                print(f"  -> [dry-run] 模拟成功")
+                report_rows.append((cfg.project, ";".join(cfg.recipients), ";".join(cfg.cc), attachment_path.name, "dry-run 成功", ""))
+                success_count += 1
+                continue
+
+            try:
+                send_one_email(
+                    smtp_host=host,
+                    smtp_port=port,
+                    user=user,
+                    password=password,
+                    sender=sender,
+                    recipients=cfg.recipients,
+                    cc=cfg.cc,
+                    subject=subject,
+                    body=body,
+                    attachment_path=attachment_path,
+                    use_tls=not args.no_tls,
+                )
+                print(f"  -> 发送成功")
+                report_rows.append((cfg.project, ";".join(cfg.recipients), ";".join(cfg.cc), attachment_path.name, "成功", ""))
+                success_count += 1
+            except Exception as e:
+                print(f"  -> 发送失败：{e}")
+                report_rows.append((cfg.project, ";".join(cfg.recipients), ";".join(cfg.cc), attachment_path.name, "失败", str(e)))
+                fail_count += 1
+
+            if args.delay and args.delay > 0:
+                time.sleep(args.delay)
+    finally:
+        release_send_lock(send_lock)
 
     print()
     print("=" * 54)
     print(f"  发送完成：成功 {success_count}，跳过 {skip_count}，失败 {fail_count}")
     print("=" * 54)
 
-    report_name = f"邮件发送报告-{datetime.now().strftime('%Y%m%d-%H%M%S')}.csv"
+    report_name = f"邮件发送报告-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.csv"
     report_path = Path(args.output_dir) / report_name
     write_report(report_path, report_rows)
     print(f"  报告已保存：{report_path}")

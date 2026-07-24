@@ -108,7 +108,10 @@ def run_split():
     if ret == 0:
         print("=" * 46)
         print("  拆分完成！结果在「拆分结果」文件夹中")
-        print("  打开 Excel 后请点击 数据 → 全部刷新")
+        if sys.platform == "win32":
+            print("  已由本机 Microsoft Excel 刷新并保存，可直接发送")
+        else:
+            print("  打开 Excel 后请点击 数据 → 全部刷新")
         print("=" * 46)
         if sys.platform == "win32":
             os.startfile("拆分结果")
