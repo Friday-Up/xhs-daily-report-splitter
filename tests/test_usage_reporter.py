@@ -133,8 +133,10 @@ class UsageReporterTests(unittest.TestCase):
             tmp.unlink()
 
     def test_create_reporter_defaults_disabled_without_token(self):
+        # _dotenv_loaded=True 使 create_usage_reporter 跳过读取真实 .env，
+        # 模拟“无 .env、无环境变量”的干净环境
         with patch.dict("os.environ", {}, clear=True):
-            usage_reporter._dotenv_loaded = False
+            usage_reporter._dotenv_loaded = True
             reporter = usage_reporter.create_usage_reporter()
             self.assertFalse(reporter.send_event(tool_code="split", action="task_start"))
             usage_reporter._dotenv_loaded = False
