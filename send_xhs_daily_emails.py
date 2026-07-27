@@ -693,7 +693,7 @@ def create_sample_config_xlsx(path: Path) -> None:
     write_simple_xlsx(path, headers, sample_rows)
 
 
-def main() -> int:
+def _main_impl(stats: Optional[dict] = None) -> int:
     load_dotenv(Path(".env"))
 
     parser = argparse.ArgumentParser(
@@ -768,6 +768,11 @@ def main() -> int:
     if not configs:
         print("[错误] 配置表中没有可处理的项目")
         return 1
+
+    if stats is not None:
+        stats["item_count"] = len(configs)
+        stats["sender"] = sender
+        stats["dry_run"] = args.dry_run
 
     today_str = args.date if args.date else datetime.now().strftime(DATE_FORMAT)
     generated_outputs = load_generated_outputs(output_dir)
@@ -910,7 +915,62 @@ def main() -> int:
     if removed:
         print(f"  已清理 {removed} 份 {args.keep_reports} 天前的旧报告")
 
+    if stats is not None:
+        stats["success_count"] = success_count
+        stats["fail_count"] = fail_count
+        stats["skip_count"] = skip_count
+        stats["date"] = today_str
+
     return 1 if fail_count > 0 else 0
+
+
+def main() -> int:
+    from usage_reporter import create_usage_reporter
+
+    reporter = create_usage_reporter()
+    task_id = f"mail-{int(time.time())}-{reporter.session_id[:8]}"
+    started = time.monotonic()
+    stats: dict = {}
+    reporter.send_event(
+        tool_code="send_email",
+        action="task_start",
+        task_id=task_id,
+        status="started",
+    )
+    exit_code = 1
+    error: Optional[str] = None
+    try:
+        exit_code = _main_impl(stats)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        extra = {"error": error}
+        reporter.send_event(
+            tool_code="send_email",
+            action="task_finish",
+            task_id=task_id,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            status="failed",
+            extra=extra,
+        )
+        raise
+    extra = {
+        "sender": stats.get("sender"),
+        "date": stats.get("date"),
+        "dry_run": stats.get("dry_run"),
+        "skip_count": stats.get("skip_count"),
+    }
+    reporter.send_event(
+        tool_code="send_email",
+        action="task_finish",
+        task_id=task_id,
+        item_count=stats.get("item_count"),
+        success_count=stats.get("success_count"),
+        fail_count=stats.get("fail_count"),
+        duration_ms=int((time.monotonic() - started) * 1000),
+        status="success" if exit_code == 0 else "failed",
+        extra={k: v for k, v in extra.items() if v is not None},
+    )
+    return exit_code
 
 
 if __name__ == "__main__":

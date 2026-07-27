@@ -2176,6 +2176,9 @@ def finalize_workbooks_with_excel(
             list_path.unlink(missing_ok=True)
 
 
+from usage_reporter import create_usage_reporter
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=f"按项目批量拆分小红书广告日报 Excel {VERSION}")
     parser.add_argument("--source", required=True, help="大日报全量 Excel 文件路径")
@@ -2194,8 +2197,12 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> None:
+def _main_impl(stats: Optional[dict] = None) -> None:
     args = parse_args()
+    if stats is not None:
+        stats["dry_run"] = args.dry_run
+        stats["source_file"] = Path(args.source).name
+        stats["template_file"] = Path(args.template).name
     source_path = Path(args.source).expanduser().resolve()
     template_path = Path(args.template).expanduser().resolve()
     output_dir = Path(args.output_dir).expanduser().resolve()
@@ -2261,6 +2268,9 @@ def main() -> None:
                 output_dir,
                 include_workbooks=False,
             )
+            if stats is not None:
+                stats["item_count"] = len(projects)
+                stats["fail_count"] = missing_count
             print(f"扫描完成：共匹配 {len(projects)} 个项目。")
             print(f"项目清单：{output_dir / '项目拆分清单.csv'}")
             if missing_count:
@@ -2278,6 +2288,9 @@ def main() -> None:
         return
 
     summary_layout = build_summary_layout(source_path, template_path)
+    if stats is not None:
+        stats["dropped_columns"] = summary_layout.dropped_source_names
+        stats["missing_columns"] = summary_layout.missing_template_names
     for name in summary_layout.dropped_source_names:
         print(f"提示：大日报【汇总数据源】列【{name}】在模板中不存在，已忽略。")
     for name in summary_layout.missing_template_names:
@@ -2312,6 +2325,9 @@ def main() -> None:
 
         matched_names = {item.project for item in projects}
         missing_count = len([p for p in project_filter.ordered if p not in matched_names]) if project_filter else 0
+        if stats is not None:
+            stats["item_count"] = len(projects)
+            stats["fail_count"] = missing_count
         print(f"扫描完成：共匹配 {len(projects)} 个项目，清单：{output_dir / '项目拆分清单.csv'}")
         if missing_count:
             print(f"注意：有效项目清单中有 {missing_count} 个项目未在大日报中匹配到，详见：{output_dir / '未匹配项目.csv'}")
@@ -2368,6 +2384,9 @@ def main() -> None:
             output_dir,
             include_workbooks=True,
         )
+        if stats is not None:
+            stats["success_count"] = len(generated)
+            stats["excel_finalized"] = excel_finalized
 
     print("完成。")
     print(f"输出目录：{output_dir}")
@@ -2376,6 +2395,60 @@ def main() -> None:
         print("输出文件已由本机 Microsoft Excel 刷新并保存，可直接发送。")
     else:
         print("打开输出文件后，请使用 数据 -> 全部刷新，或右键透视表选择【刷新】。")
+
+
+def _report_split_finish(reporter, task_id: str, started: float, stats: dict, status: str, error: Optional[str]) -> None:
+    extra = {
+        "source_file": stats.get("source_file"),
+        "template_file": stats.get("template_file"),
+        "dry_run": stats.get("dry_run"),
+        "excel_finalized": stats.get("excel_finalized"),
+        "dropped_columns": stats.get("dropped_columns"),
+        "missing_columns": stats.get("missing_columns"),
+    }
+    if error:
+        extra["error"] = error
+    reporter.send_event(
+        tool_code="split",
+        action="task_finish",
+        task_id=task_id,
+        item_count=stats.get("item_count"),
+        success_count=stats.get("success_count"),
+        fail_count=stats.get("fail_count"),
+        duration_ms=int((time.monotonic() - started) * 1000),
+        status=status,
+        extra={k: v for k, v in extra.items() if v not in (None, [], {})},
+    )
+
+
+def main() -> None:
+    reporter = create_usage_reporter()
+    task_id = f"split-{int(time.time())}-{reporter.session_id[:8]}"
+    started = time.monotonic()
+    stats: dict = {}
+    reporter.send_event(
+        tool_code="split",
+        action="task_start",
+        task_id=task_id,
+        status="started",
+    )
+    try:
+        _main_impl(stats)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        _report_split_finish(
+            reporter, task_id, started, stats,
+            "failed" if code else "success",
+            f"exit code {code}" if code else None,
+        )
+        raise
+    except Exception as exc:
+        _report_split_finish(
+            reporter, task_id, started, stats,
+            "failed", f"{type(exc).__name__}: {exc}",
+        )
+        raise
+    _report_split_finish(reporter, task_id, started, stats, "success", None)
 
 
 if __name__ == "__main__":
