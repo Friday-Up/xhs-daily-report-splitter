@@ -230,6 +230,93 @@ class PackageCleanupTests(unittest.TestCase):
         self.assertIn(b'<c r="V2"><f>A2</f></c>', cleaned)
 
 
+class SummaryLayoutTests(unittest.TestCase):
+    @staticmethod
+    def _new_order_source_header():
+        # 7.24 新大日报：达人名称/现金消费提前，笔记id 移到 M，新增单元名称
+        names = [
+            "年", "月", "日", "归属项目", "阅读量", "发布形式",
+            "达人名称", "现金消费", "日期", "账户名称", "计划名称",
+            "广告类型", "笔记id", "优化目标", "账面消费", "展现量",
+            "单元名称",
+        ]
+        return {i + 1: name for i, name in enumerate(names)}
+
+    @staticmethod
+    def _old_order_template_header():
+        names = [
+            "年", "月", "日", "归属项目", "阅读量", "发布形式",
+            "日期", "账户名称", "计划名称", "广告类型", "达人名称",
+            "笔记id", "优化目标", "账面消费", "展现量",
+        ]
+        return {i + 1: name for i, name in enumerate(names)}
+
+    def test_layout_maps_reordered_columns_by_header_name(self):
+        layout = splitter.resolve_summary_layout(
+            self._new_order_source_header(),
+            self._old_order_template_header(),
+        )
+
+        by_target = {tgt: src for src, tgt in layout.mapping}
+        self.assertEqual(by_target[11], 7)   # 模板达人名称 <- 大日报 G
+        self.assertEqual(by_target[12], 13)  # 模板笔记id <- 大日报 M
+        self.assertEqual(by_target[7], 9)    # 模板日期 <- 大日报 I
+        self.assertEqual(by_target[9], 11)   # 模板计划名称 <- 大日报 K
+        self.assertEqual(layout.project_col, 4)
+        self.assertEqual(layout.plan_col, 11)
+        self.assertEqual(layout.note_col, 13)
+        self.assertEqual(layout.target_max_col, 15)
+        # 简化模板里没有现金消费/单元名称 -> 两列都被忽略并给出提示
+        self.assertEqual(layout.dropped_source_names, ["现金消费", "单元名称"])
+        self.assertEqual(layout.missing_template_names, [])
+
+    def test_layout_missing_project_header_raises(self):
+        source = self._new_order_source_header()
+        del source[4]
+        with self.assertRaisesRegex(ValueError, "归属项目"):
+            splitter.resolve_summary_layout(
+                source,
+                self._old_order_template_header(),
+            )
+
+    def test_layout_reports_template_column_missing_in_source(self):
+        source = self._new_order_source_header()
+        template = self._old_order_template_header()
+        template[16] = "现金消费"  # 模板保留了旧位置的现金消费 -> 名称映射仍能命中
+        template[17] = "新指标"
+
+        layout = splitter.resolve_summary_layout(source, template)
+
+        by_target = {tgt: src for src, tgt in layout.mapping}
+        self.assertEqual(by_target[16], 8)   # 现金消费按名称命中大日报 H
+        self.assertIsNone(by_target[17])     # 新指标在大日报不存在
+        self.assertEqual(layout.missing_template_names, ["新指标"])
+
+    def test_map_source_to_target_uses_header_layout(self):
+        layout = splitter.resolve_summary_layout(
+            self._new_order_source_header(),
+            self._old_order_template_header(),
+        )
+        values = {
+            4: "项目A",      # 归属项目
+            7: "达人甲",     # 达人名称（新位置 G）
+            8: 1234.5,       # 现金消费（新位置 H）
+            13: "note-1",    # 笔记id（新位置 M）
+            15: 88.0,        # 账面消费（新位置 O）
+        }
+
+        row = splitter.map_source_to_target(values, layout)
+
+        self.assertEqual(len(row), 15)
+        self.assertEqual(row[3], "项目A")    # D 归属项目
+        self.assertEqual(row[10], "达人甲")  # K 模板达人名称
+        self.assertEqual(row[11], "note-1")  # L 模板笔记id
+        self.assertEqual(row[13], 88.0)      # N 模板账面消费
+        # 模板没有现金消费列 -> 不出现在行内；空位保持 None
+        self.assertIsNone(row[6])            # G 模板日期 <- 大日报 I 未给值
+        self.assertNotIn(1234.5, row)
+
+
 class ExcelFinalizeTests(unittest.TestCase):
     def test_powershell_refresh_script_is_ascii_for_windows_powershell_5(self):
         script_path = Path(splitter.__file__).with_name(

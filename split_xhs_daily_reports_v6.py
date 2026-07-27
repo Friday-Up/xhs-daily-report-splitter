@@ -4,7 +4,7 @@
 小红书广告日报批量拆分脚本 v6
 
 核心逻辑：
-1. 从大日报【汇总数据源】按 D 列【归属项目】筛选数据；
+1. 从大日报【汇总数据源】按表头【归属项目】筛选数据（列顺序可调整，输出始终以模板列顺序为准）；
 2. 【投放规划数据】【项目进度】【笔记对照】同步只保留当前项目关联数据；
 3. 项目进度公式改为当前文件内部引用，移除模板中的旧大日报外链；
 4. 透视表筛选保留当前项目，清空旧结果和记录缓存，打开后从当前数据刷新；
@@ -74,13 +74,17 @@ def resilient_temp_directory(
         shutil.rmtree(path, ignore_errors=True)
 
 
-# 大日报与小日报模板【汇总数据源】列结构一致（A-AO，共 41 列），1:1 直接复制。
+# 【汇总数据源】按表头名称映射：大日报可调整列顺序，输出列顺序始终以模板为准。
+# 以下固定列号仅作为兜底默认值（不传 SummaryLayout 时的旧行为）。
 SOURCE_TO_TARGET = list(zip(range(1, 42), range(1, 42)))
 NEEDED_SOURCE_COLS: Set[int] = set(range(1, 42))
 TARGET_MAX_COL = 41
 PROJECT_COL = 4
 PLAN_COL = 9
 PROJECT_PARSE_COLS = {PROJECT_COL, PLAN_COL}
+PROJECT_HEADER_NAME = "归属项目"
+PLAN_HEADER_NAME = "计划名称"
+NOTE_ID_HEADER_NAMES = {"笔记id", "笔记ID", "笔记Id"}
 
 NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -110,6 +114,18 @@ class ProjectFilter:
     ordered: List[str]
     duplicates: List[str]
     source_file: Optional[Path] = None
+
+
+@dataclass
+class SummaryLayout:
+    """【汇总数据源】表头映射：src_col 为 None 表示模板该列在大日报中不存在。"""
+    mapping: List[Tuple[Optional[int], int]]
+    project_col: int
+    plan_col: Optional[int]
+    note_col: Optional[int]
+    target_max_col: int
+    dropped_source_names: List[str]
+    missing_template_names: List[str]
 
 
 @dataclass
@@ -508,21 +524,127 @@ def translate_progress_formula(
     )
 
 
-def project_from_values(values_by_col: Dict[int, object]) -> str:
-    project = values_by_col.get(PROJECT_COL)
+def project_from_values(
+    values_by_col: Dict[int, object],
+    project_col: int = PROJECT_COL,
+    plan_col: Optional[int] = PLAN_COL,
+) -> str:
+    project = values_by_col.get(project_col)
     if project is not None and str(project).strip():
         return str(project).strip()
-    plan = values_by_col.get(PLAN_COL)
-    if plan is not None and str(plan).strip():
-        return str(plan).split("-")[0].strip()
+    if plan_col is not None:
+        plan = values_by_col.get(plan_col)
+        if plan is not None and str(plan).strip():
+            return str(plan).split("-")[0].strip()
     return "未识别项目"
 
 
-def map_source_to_target(values_by_col: Dict[int, object]) -> List[object]:
-    row = [None] * TARGET_MAX_COL
-    for src_col, tgt_col in SOURCE_TO_TARGET:
-        row[tgt_col - 1] = values_by_col.get(src_col)
+def map_source_to_target(
+    values_by_col: Dict[int, object],
+    layout: Optional[SummaryLayout] = None,
+) -> List[object]:
+    if layout is None:
+        row = [None] * TARGET_MAX_COL
+        for src_col, tgt_col in SOURCE_TO_TARGET:
+            row[tgt_col - 1] = values_by_col.get(src_col)
+        return row
+    row = [None] * layout.target_max_col
+    for src_col, tgt_col in layout.mapping:
+        if src_col is not None:
+            row[tgt_col - 1] = values_by_col.get(src_col)
     return row
+
+
+def read_sheet_header_map(
+    xlsx_path: Path,
+    sheet_name: str,
+    max_col: int = 200,
+) -> Dict[int, str]:
+    """读取 sheet 第 1 行表头：列号 -> 名称（去空白，忽略空单元格）。"""
+    shared_strings = load_shared_strings(xlsx_path)
+    sheet_path = get_sheet_path(xlsx_path, sheet_name)
+    with zipfile.ZipFile(xlsx_path) as zf:
+        for row_xml in iter_sheet_rows_from_zip(zf, sheet_path):
+            row_match = ROWNUM_RE.search(row_xml[:120])
+            if not row_match:
+                continue
+            if int(row_match.group(1)) != 1:
+                break
+            values = parse_needed_cells(
+                row_xml, shared_strings, set(range(1, max_col + 1))
+            )
+            return {
+                col: str(value).strip()
+                for col, value in values.items()
+                if value is not None and str(value).strip()
+            }
+    raise ValueError(f"{xlsx_path.name} 的【{sheet_name}】缺少表头行")
+
+
+def find_header_col(header: Dict[int, str], names: Set[str]) -> Optional[int]:
+    normalized = {name.strip().lower() for name in names}
+    for col, name in sorted(header.items()):
+        if name.strip().lower() in normalized:
+            return col
+    return None
+
+
+def resolve_summary_layout(
+    source_header: Dict[int, str],
+    template_header: Dict[int, str],
+) -> SummaryLayout:
+    """按表头名称建立 大日报 -> 模板 的列映射（纯函数，便于测试）。"""
+    source_by_name: Dict[str, int] = {}
+    source_by_name_lower: Dict[str, int] = {}
+    for col, name in sorted(source_header.items()):
+        source_by_name.setdefault(name, col)
+        source_by_name_lower.setdefault(name.lower(), col)
+
+    mapping: List[Tuple[Optional[int], int]] = []
+    for tgt_col in sorted(template_header):
+        name = template_header[tgt_col]
+        src_col = source_by_name.get(name)
+        if src_col is None:
+            src_col = source_by_name_lower.get(name.lower())
+        mapping.append((src_col, tgt_col))
+
+    project_col = find_header_col(source_header, {PROJECT_HEADER_NAME})
+    if project_col is None:
+        raise ValueError(
+            f"大日报【汇总数据源】表头中找不到【{PROJECT_HEADER_NAME}】列，"
+            "请检查表头是否被删除或改名。"
+        )
+    plan_col = find_header_col(source_header, {PLAN_HEADER_NAME})
+    note_col = find_header_col(source_header, NOTE_ID_HEADER_NAMES)
+
+    source_names_lower = {name.lower() for name in source_header.values()}
+    template_names_lower = {name.lower() for name in template_header.values()}
+    dropped = [
+        name
+        for _, name in sorted(source_header.items())
+        if name.lower() not in template_names_lower
+    ]
+    missing = [
+        name
+        for _, name in sorted(template_header.items())
+        if name.lower() not in source_names_lower
+    ]
+    return SummaryLayout(
+        mapping=mapping,
+        project_col=project_col,
+        plan_col=plan_col,
+        note_col=note_col,
+        target_max_col=max(template_header),
+        dropped_source_names=dropped,
+        missing_template_names=missing,
+    )
+
+
+def build_summary_layout(source_path: Path, template_path: Path) -> SummaryLayout:
+    return resolve_summary_layout(
+        read_sheet_header_map(source_path, SHEET_NAME),
+        read_sheet_header_map(template_path, SHEET_NAME),
+    )
 
 
 def detect_header_indexes(header: Sequence[str]) -> Tuple[int, Optional[int]]:
@@ -840,6 +962,15 @@ def scan_project_counts(source_path: Path, project_filter: Optional[ProjectFilte
     shared_strings = load_shared_strings(source_path)
     sheet_path = get_sheet_path(source_path, SHEET_NAME)
     filter_set = project_filter.projects if project_filter else None
+    header = read_sheet_header_map(source_path, SHEET_NAME)
+    project_col = find_header_col(header, {PROJECT_HEADER_NAME})
+    if project_col is None:
+        raise ValueError(
+            f"大日报【汇总数据源】表头中找不到【{PROJECT_HEADER_NAME}】列，"
+            "请检查表头是否被删除或改名。"
+        )
+    plan_col = find_header_col(header, {PLAN_HEADER_NAME})
+    parse_cols = {project_col} | ({plan_col} if plan_col is not None else set())
     counts: Dict[str, int] = {}
     scanned = 0
     t0 = time.time()
@@ -849,8 +980,8 @@ def scan_project_counts(source_path: Path, project_filter: Optional[ProjectFilte
             if not rn or int(rn.group(1)) == 1:
                 continue
             scanned += 1
-            project_values = parse_needed_cells(row_xml, shared_strings, PROJECT_PARSE_COLS)
-            project = project_from_values(project_values)
+            project_values = parse_needed_cells(row_xml, shared_strings, parse_cols)
+            project = project_from_values(project_values, project_col, plan_col)
             if filter_set is not None and project not in filter_set:
                 continue
             counts[project] = counts.get(project, 0) + 1
@@ -872,10 +1003,25 @@ def write_project_temp_files(
     project_filter: Optional[ProjectFilter],
     temp_dir: Path,
     output_dir: Path,
+    layout: Optional[SummaryLayout] = None,
 ) -> List[ProjectData]:
     shared_strings = load_shared_strings(source_path)
     sheet_path = get_sheet_path(source_path, SHEET_NAME)
     filter_set = project_filter.projects if project_filter else None
+    if layout is not None:
+        project_col = layout.project_col
+        plan_col = layout.plan_col
+        note_col = layout.note_col
+        parse_cols = {project_col} | ({plan_col} if plan_col is not None else set())
+        needed_cols = {src for src, _ in layout.mapping if src is not None} | parse_cols
+        if note_col is not None:
+            needed_cols.add(note_col)
+    else:
+        project_col = PROJECT_COL
+        plan_col = PLAN_COL
+        note_col = 12
+        parse_cols = PROJECT_PARSE_COLS
+        needed_cols = NEEDED_SOURCE_COLS
 
     handles: Dict[str, object] = {}
     project_to_file: Dict[str, Path] = {}
@@ -892,15 +1038,15 @@ def write_project_temp_files(
                     continue
                 scanned += 1
 
-                project_values = parse_needed_cells(row_xml, shared_strings, PROJECT_PARSE_COLS)
-                project = project_from_values(project_values)
+                project_values = parse_needed_cells(row_xml, shared_strings, parse_cols)
+                project = project_from_values(project_values, project_col, plan_col)
                 if filter_set is not None and project not in filter_set:
                     if scanned % 100000 == 0:
                         print(f"已扫描 {scanned} 行，用时 {time.time() - t0:.1f}s", file=sys.stderr, flush=True)
                     continue
 
-                values_by_col = parse_needed_cells(row_xml, shared_strings, NEEDED_SOURCE_COLS)
-                mapped_row = map_source_to_target(values_by_col)
+                values_by_col = parse_needed_cells(row_xml, shared_strings, needed_cols)
+                mapped_row = map_source_to_target(values_by_col, layout)
 
                 if project not in project_to_file:
                     digest = hashlib.sha1(project.encode("utf-8")).hexdigest()[:12]
@@ -910,7 +1056,7 @@ def write_project_temp_files(
                     note_ids[project] = set()
                 handles[project].write(json.dumps(mapped_row, ensure_ascii=False, separators=(",", ":")) + "\n")
                 counts[project] += 1
-                note_id = values_by_col.get(12)
+                note_id = values_by_col.get(note_col) if note_col is not None else None
                 if note_id is not None and str(note_id).strip():
                     note_ids[project].add(str(note_id).strip())
 
@@ -1129,10 +1275,15 @@ def cell_xml(row_num: int, col_num: int, value, style_by_col: Dict[int, str]) ->
     return f'<c r="{ref}"{style} t="inlineStr"><is><t{space}>{escaped}</t></is></c>'
 
 
-def build_sheet_xml(template_sheet_xml: bytes, rows_jsonl: Path, row_count: int) -> bytes:
+def build_sheet_xml(
+    template_sheet_xml: bytes,
+    rows_jsonl: Path,
+    row_count: int,
+    target_max_col: int = TARGET_MAX_COL,
+) -> bytes:
     before, header_row, style_by_col, after = split_sheet_template(template_sheet_xml)
     last_row = row_count + 1
-    last_col = num_to_col(TARGET_MAX_COL)
+    last_col = num_to_col(target_max_col)
 
     if b"<dimension" in before:
         before = re.sub(rb'<dimension ref="[^"]+"/>', f'<dimension ref="A1:{last_col}{last_row}"/>'.encode(), before, count=1)
@@ -1142,7 +1293,7 @@ def build_sheet_xml(template_sheet_xml: bytes, rows_jsonl: Path, row_count: int)
         for idx, line in enumerate(f, start=2):
             values = json.loads(line)
             cells = [cell_xml(idx, col_num, value, style_by_col) for col_num, value in enumerate(values, start=1)]
-            row_xml = f'<row r="{idx}" spans="1:{TARGET_MAX_COL}">' + "".join(cells) + "</row>"
+            row_xml = f'<row r="{idx}" spans="1:{target_max_col}">' + "".join(cells) + "</row>"
             parts.append(row_xml.encode("utf-8"))
     parts.append(after)
     return b"".join(parts)
@@ -1800,6 +1951,7 @@ def write_project_workbook(
     output_path: Path,
     project_data: ProjectData,
     progress: Optional[ProgressRow],
+    summary_target_max_col: int = TARGET_MAX_COL,
 ) -> None:
     template_sheet_paths = get_sheet_paths(template_path)
     required_sheets = {
@@ -1854,6 +2006,7 @@ def write_project_workbook(
                 zin.read(summary_path),
                 project_data.summary_rows,
                 project_data.summary_count,
+                summary_target_max_col,
             ),
             planning_path: build_filtered_data_sheet_xml(
                 planning_template,
@@ -2124,6 +2277,14 @@ def main() -> None:
                 )
         return
 
+    summary_layout = build_summary_layout(source_path, template_path)
+    for name in summary_layout.dropped_source_names:
+        print(f"提示：大日报【汇总数据源】列【{name}】在模板中不存在，已忽略。")
+    for name in summary_layout.missing_template_names:
+        print(f"提示：模板列【{name}】在大日报中不存在，该列输出为空。")
+    if summary_layout.note_col is None:
+        print("提示：大日报【汇总数据源】表头中找不到【笔记id】列，笔记对照将为空。")
+
     with resilient_temp_directory(
         prefix="xhs_split_",
         parent=output_dir.parent,
@@ -2136,6 +2297,7 @@ def main() -> None:
             project_filter,
             tmp_dir,
             staging_output,
+            summary_layout,
         )
 
         if not projects:
@@ -2145,7 +2307,7 @@ def main() -> None:
                 include_workbooks=False,
             )
             print("没有匹配到需要导出的项目。")
-            print(f"请检查项目名是否与 D 列【归属项目】完全一致。清单已输出：{output_dir / '项目拆分清单.csv'}")
+            print(f"请检查项目名是否与【归属项目】列完全一致。清单已输出：{output_dir / '项目拆分清单.csv'}")
             sys.exit(2)
 
         matched_names = {item.project for item in projects}
@@ -2186,6 +2348,7 @@ def main() -> None:
                 output_path,
                 item,
                 progress,
+                summary_layout.target_max_col,
             )
             generated[item.project] = output_path.name
             generated_paths.append(output_path)
