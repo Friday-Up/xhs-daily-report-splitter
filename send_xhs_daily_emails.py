@@ -42,7 +42,7 @@ except (AttributeError, OSError):
     pass
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from email import encoders
 from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
@@ -70,6 +70,20 @@ DEFAULT_SUBJECT_TEMPLATE = "助推日报-{项目名}-小红书-京东-京汇达-
 DEFAULT_BODY_TEMPLATE = "Dear，附件内容为[{项目名}]日报数据，请查收。"
 
 DATE_FORMAT = "%Y/%m/%d"
+
+# ---- 正文附表（BY项目 透视表）----
+PIVOT_SHEET_NAME = "BY项目"
+PIVOT_FIRST_HEADER = "项目"
+PIVOT_LAST_HEADER = "综合得分"
+PIVOT_FILTER_LABEL = "归属项目"
+PIVOT_TOTAL_LABEL = "总计"
+PIVOT_BLANK_LABELS = {"(空白)", "(blank)"}
+# 透视缓存未刷新时，缓存数据属于其他项目，绝不能用于正文附表
+PERCENT_HEADERS = {"ctr", "互动率", "按钮点击率", "点击到达率", "转化率", "穿透率"}
+INTEGER_HEADERS = {"阅读量", "展现量", "点击量", "互动量", "app打开量", "综合得分"}
+DATE_SERIAL_MIN = 30000  # 1982 年以后，排除普通数值误判为日期
+DATE_SERIAL_MAX = 80000
+EXCEL_EPOCH = date(1899, 12, 30)
 
 
 class EmailSendError(Exception):
@@ -170,8 +184,8 @@ def cell_text(cell: ET.Element, shared_strings: List[str]) -> str:
     return text
 
 
-def read_xlsx_rows(path: Path) -> List[Dict[int, str]]:
-    """读取 xlsx 第一个 sheet，返回每行单元格的字典 {列索引: 文本}。"""
+def read_xlsx_rows(path: Path, sheet_name: Optional[str] = None) -> List[Dict[int, str]]:
+    """读取 xlsx 指定 sheet（默认第一个），返回每行单元格的字典 {列索引: 文本}。"""
     rows: List[Dict[int, str]] = []
     with zipfile.ZipFile(path, "r") as zf:
         shared_strings = load_shared_strings(zf)
@@ -183,14 +197,16 @@ def read_xlsx_rows(path: Path) -> List[Dict[int, str]]:
             for rel in rels.iter()
             if rel.attrib.get("Id") and rel.attrib.get("Target")
         }
-        first_rid = None
+        target_rid = None
         for sheet in workbook.iter(f"{{{NS_MAIN}}}sheet"):
-            first_rid = sheet.attrib.get(f"{{{NS_REL}}}id")
-            if first_rid:
+            if sheet_name is not None and sheet.attrib.get("name") != sheet_name:
+                continue
+            target_rid = sheet.attrib.get(f"{{{NS_REL}}}id")
+            if target_rid:
                 break
-        if not first_rid:
+        if not target_rid:
             return rows
-        target = rid_to_target.get(first_rid, "")
+        target = rid_to_target.get(target_rid, "")
         sheet_path = target.lstrip("/")
         if sheet_path.startswith("xl/"):
             pass
@@ -343,6 +359,185 @@ def find_attachment(project: str, hint: str, output_dir: Path) -> Optional[Path]
     return None
 
 
+def _trimmed_cells(row: Dict[int, str]) -> Dict[int, str]:
+    return {idx: (value or "").strip() for idx, value in row.items()}
+
+
+def _is_pivot_header(row: Dict[int, str]) -> bool:
+    values = set(_trimmed_cells(row).values())
+    return PIVOT_FIRST_HEADER in values and PIVOT_LAST_HEADER in values
+
+
+def _parse_serial_date(raw: str) -> Optional[str]:
+    """把 Excel 日期序列号或日期字符串规范为 YYYY/M/D；不是日期返回 None。"""
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        serial = float(text)
+    except ValueError:
+        serial = None
+    if serial is not None:
+        if DATE_SERIAL_MIN <= serial <= DATE_SERIAL_MAX:
+            day = EXCEL_EPOCH + timedelta(days=int(serial))
+            return f"{day.year}/{day.month}/{day.day}"
+        return None
+    m = re.match(r"^(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?$", text)
+    if m:
+        return f"{int(m.group(1))}/{int(m.group(2))}/{int(m.group(3))}"
+    return None
+
+
+def _format_metric(header: str, raw: str) -> str:
+    """按列名把透视表原始数值格式化成截图样式（百分比/整数/两位小数）。"""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    try:
+        value = float(text)
+    except ValueError:
+        return text
+    name = header.strip().lower()
+    if name in PERCENT_HEADERS:
+        return f"{value * 100:.2f}%"
+    if name in INTEGER_HEADERS:
+        return str(int(round(value)))
+    return f"{value:.2f}"
+
+
+def extract_by_project_table(
+    xlsx_path: Path, project: str
+) -> Optional[Tuple[List[str], List[Tuple[List[str], bool]]]]:
+    """从单项目日报的【BY项目】sheet 提取按日期的透视表。
+
+    返回 (表头, [(行单元格, 是否总计行)])；数据不可用（无 sheet、
+    透视缓存未刷新、无日期行）时返回 None，调用方降级为纯文本正文。
+    """
+    try:
+        rows = read_xlsx_rows(xlsx_path, sheet_name=PIVOT_SHEET_NAME)
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile, ET.ParseError):
+        return None
+    if not rows:
+        return None
+
+    header_positions = [i for i, row in enumerate(rows) if _is_pivot_header(row)]
+    if not header_positions:
+        return None
+
+    # 新鲜度校验：第一个透视表（按项目汇总）的数据行项目名必须等于本项目，
+    # 否则说明文件未经 Excel 刷新，缓存是其他项目的旧数据。
+    first_header = _trimmed_cells(rows[header_positions[0]])
+    proj_col = next(
+        idx for idx, value in first_header.items() if value == PIVOT_FIRST_HEADER
+    )
+    cached_project = ""
+    for row in rows[header_positions[0] + 1:]:
+        if _is_pivot_header(row):
+            break
+        label = (row.get(proj_col) or "").strip()
+        if label and label not in PIVOT_BLANK_LABELS and label != PIVOT_TOTAL_LABEL:
+            cached_project = label
+            break
+    if cached_project != project.strip():
+        return None
+
+    # 定位按日期的透视表：表头后面跟着日期行（序列号或日期字符串）。
+    for pos in header_positions:
+        header = _trimmed_cells(rows[pos])
+        date_col = next(
+            (idx for idx, value in header.items() if value == PIVOT_FIRST_HEADER),
+            proj_col,
+        )
+        date_row_indexes = []
+        for i in range(pos + 1, min(pos + 8, len(rows))):
+            if _is_pivot_header(rows[i]):
+                break
+            if _parse_serial_date(rows[i].get(date_col, "")):
+                date_row_indexes.append(i)
+        if not date_row_indexes:
+            continue
+
+        last_col = next(
+            (idx for idx, value in header.items() if value == PIVOT_LAST_HEADER),
+            max(header),
+        )
+        col_indexes = list(range(date_col, last_col + 1))
+        headers = [header.get(idx, "") for idx in col_indexes]
+
+        result_rows: List[Tuple[List[str], bool]] = []
+        for row in rows[pos + 1:]:
+            if _is_pivot_header(row):
+                break
+            label = (row.get(date_col) or "").strip()
+            if not label or label in PIVOT_BLANK_LABELS:
+                continue
+            if label == PIVOT_TOTAL_LABEL:
+                cells = [PIVOT_TOTAL_LABEL] + [
+                    _format_metric(headers[i], row.get(col_indexes[i], ""))
+                    for i in range(1, len(col_indexes))
+                ]
+                result_rows.append((cells, True))
+                break
+            date_label = _parse_serial_date(label)
+            if date_label is None:
+                continue
+            cells = [date_label] + [
+                _format_metric(headers[i], row.get(col_indexes[i], ""))
+                for i in range(1, len(col_indexes))
+            ]
+            result_rows.append((cells, False))
+
+        if any(not is_total for _, is_total in result_rows):
+            display_headers = ["日期"] + headers[1:]
+            return display_headers, result_rows
+    return None
+
+
+def build_pivot_table_html(
+    headers: List[str], rows: List[Tuple[List[str], bool]]
+) -> str:
+    """渲染成 BY项目 截图样式的蓝头表格。
+
+    样式集中在 <style>（放 <head>，见 compose_html_body），避免 60+ 行 ×
+    20+ 列的内联样式把邮件撑过 Gmail 约 102KB 的折叠线；table 上的
+    border/cellpadding 属性是样式被剥离时的兜底网格。
+    """
+    parts = [
+        '<table class="xhs-tb" border="1" cellspacing="0" cellpadding="3" bordercolor="#B4C6E7">',
+        "<thead><tr>",
+    ]
+    for header in headers:
+        parts.append(f"<th>{html_escape(header)}</th>")
+    parts.append("</tr></thead><tbody>")
+    for cells, is_total in rows:
+        parts.append('<tr class="xhs-z">' if is_total else "<tr>")
+        for i, cell in enumerate(cells):
+            if i == 0:
+                parts.append(f'<td class="xhs-d">{html_escape(cell)}</td>')
+            else:
+                parts.append(f"<td>{html_escape(cell)}</td>")
+        parts.append("</tr>")
+    parts.append("</tbody></table>")
+    return "".join(parts)
+
+
+def compose_html_body(plain_body: str, table_html: str) -> str:
+    """HTML 正文 = 纯文本正文转义换行 + 末尾追加数据表格（完整文档，<style> 放 <head>）。"""
+    escaped = html_escape(plain_body).replace("\r\n", "\n").replace("\n", "<br>")
+    return (
+        '<html><head><meta charset="utf-8"><style type="text/css">'
+        ".xhs-tb{border-collapse:collapse;font-family:Microsoft YaHei,Arial,sans-serif;font-size:12px;color:#000;}"
+        ".xhs-tb th{background-color:#305496;color:#fff;font-weight:bold;padding:4px 8px;border:1px solid #8EAADB;white-space:nowrap;text-align:center;}"
+        ".xhs-tb td{padding:2px 8px;border:1px solid #B4C6E7;white-space:nowrap;text-align:right;}"
+        ".xhs-tb td.xhs-d{text-align:center;}"
+        ".xhs-tb tr.xhs-z td{font-weight:bold;background-color:#D9E1F2;}"
+        ".xhs-body{font-family:Microsoft YaHei,Arial,sans-serif;font-size:13px;}"
+        "</style></head><body>"
+        f'<div class="xhs-body">{escaped}</div><br>{table_html}'
+        "</body></html>"
+    )
+
+
 def load_dotenv(path: Path = Path(".env")) -> None:
     """轻量读取 .env 文件到环境变量。"""
     if not path.exists():
@@ -383,15 +578,22 @@ def send_one_email(
     body: str,
     attachment_path: Optional[Path],
     use_tls: bool,
+    html_body: Optional[str] = None,
 ) -> None:
     """通过 SMTP 发送一封邮件。"""
-    msg = MIMEMultipart()
+    msg = MIMEMultipart("mixed")
     msg["From"] = sender
     msg["To"] = "; ".join(recipients)
     if cc:
         msg["Cc"] = "; ".join(cc)
     msg["Subject"] = subject
-    msg.attach(MIMEText(body, "plain", "utf-8"))
+    if html_body:
+        alternative = MIMEMultipart("alternative")
+        alternative.attach(MIMEText(body, "plain", "utf-8"))
+        alternative.attach(MIMEText(html_body, "html", "utf-8"))
+        msg.attach(alternative)
+    else:
+        msg.attach(MIMEText(body, "plain", "utf-8"))
 
     if attachment_path:
         with open(attachment_path, "rb") as f:
@@ -862,6 +1064,24 @@ def _main_impl(stats: Optional[dict] = None) -> int:
             subject = render_template(cfg.subject_template or DEFAULT_SUBJECT_TEMPLATE, cfg.project, today_str)
             body = render_template(cfg.body_template or DEFAULT_BODY_TEMPLATE, cfg.project, today_str)
 
+            html_body: Optional[str] = None
+            try:
+                table = extract_by_project_table(attachment_path, cfg.project)
+            except Exception as exc:
+                table = None
+                print(f"  正文附表：读取失败（{exc}），本次按纯文本发送")
+            if table is not None:
+                table_headers, table_rows = table
+                day_count = sum(1 for _, is_total in table_rows if not is_total)
+                has_total = any(is_total for _, is_total in table_rows)
+                html_body = compose_html_body(
+                    body, build_pivot_table_html(table_headers, table_rows)
+                )
+                summary = f"{day_count} 天" + (" + 总计" if has_total else "")
+                print(f"  正文附表：{summary}，{len(table_headers)} 列")
+            else:
+                print("  正文附表：无（附件透视表未经 Excel 刷新或无缓存值，按纯文本发送）")
+
             print(f"  收件人：{'; '.join(cfg.recipients)}")
             if cfg.cc:
                 print(f"  抄送：{'; '.join(cfg.cc)}")
@@ -887,6 +1107,7 @@ def _main_impl(stats: Optional[dict] = None) -> int:
                     body=body,
                     attachment_path=attachment_path,
                     use_tls=not args.no_tls,
+                    html_body=html_body,
                 )
                 print(f"  -> 发送成功")
                 report_rows.append((cfg.project, ";".join(cfg.recipients), ";".join(cfg.cc), attachment_path.name, "成功", ""))
