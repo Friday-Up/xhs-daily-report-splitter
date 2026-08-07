@@ -21,7 +21,7 @@ from typing import Optional
 from urllib import request as urllib_request
 
 APP_NAME = "xhs-daily-report-splitter"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 DEFAULT_ENDPOINT = "http://114.67.72.156/AllSpark/api/live-tools/events"
 ENV_ENDPOINT = "XHS_USAGE_EVENT_ENDPOINT"
